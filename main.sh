@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# BobHasAnewLinuxDistro 2.1.2
+# BobHasAnewLinuxDistro 2.1.3
 set -uo pipefail
 umask 077
 APP=BobHasAnewLinuxDistro
-VERSION=2.1.2
+VERSION=2.1.3
 ROOT="${BOB_ROOT:-$HOME/Downloads/Installers/$APP}"
 INSTALLERS="$ROOT/installers"; LOGS="$ROOT/logs"; REPORTS="$ROOT/reports"; CACHE="$ROOT/cache"
 export PATH="$HOME/.local/bin:$HOME/.local/share/fnm:$HOME/.dotnet:$HOME/development/flutter/bin:$PATH"
@@ -17,10 +17,43 @@ fi
 ROWS=(); DOWNLOADS=(); DETAIL=''; GNOME_MAJOR=''; GNOME_BACKUP=''; FNM_READY=0; DOTNET_READY=0
 FLATPAK_READY=0; SNAP_READY=0; RESTART_NEEDED=0
 LOG=''; REPORT=''
+LIVE=0; TTY=/dev/tty; UI_LINES=(); STICKY=(); PROGRESS_TAG=''; UI_TRIM=1
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 CATALOG_FILE="${BOB_CATALOG:-$SCRIPT_DIR/catalog.json}"
 CATALOG=()
+
+ui_paint() {
+    (( LIVE )) || return 0
+    local rows max n start=0 line
+    local -a view=()
+    rows=$(stty size <"$TTY" 2>/dev/null | awk '{print $1}')
+    rows=${rows:-24}
+    max=$((rows - ${#STICKY[@]} - 10))
+    (( max < 8 )) && max=8
+    n=${#UI_LINES[@]}
+    if (( UI_TRIM && n > max )); then start=$((n - max)); view=("${UI_LINES[@]:$start}"); else view=("${UI_LINES[@]}"); fi
+    {
+        printf '\033[H\033[2J\033[3J'
+        printf '%s%s' "$C_CYAN" "$C_BOLD"
+        cat <<'ART'
+  ____        _     _   _                 _   _
+ | __ )  ___ | |__ | | | | __ _ ___  __ _| \ | | _____      __
+ |  _ \ / _ \| '_ \| |_| |/ _` / __|/ _` |  \| |/ _ \ \ /\ / /
+ | |_) | (_) | |_) |  _  | (_| \__ \ (_| | |\  |  __/\ V  V /
+ |____/ \___/|_.__/|_| |_|\__,_|___/\__,_|_| \_|\___| \_/\_/
+                 LINUX DISTRO
+ART
+        printf '%s%s  v%s%s\n' "$C_RESET" "$C_BLUE" "$VERSION" "$C_RESET"
+        printf '%s------------------------------------------------------------%s\n' "$C_DIM" "$C_RESET"
+        for line in "${STICKY[@]}" "${view[@]}"; do printf '%s\n' "$line"; done
+    } >"$TTY"
+}
+ui_line() {
+    local line=$1
+    printf '%s\n' "$line"
+    if (( LIVE )); then UI_LINES+=("$line"); ui_paint; fi
+}
 
 load_catalog() {
     local file=${1:-$CATALOG_FILE}
@@ -67,6 +100,7 @@ PY
 
 
 header() {
+    if (( LIVE )); then ui_paint; return; fi
     printf '\n%s%s' "$C_CYAN" "$C_BOLD"
     cat <<'ART'
   ____        _     _   _                 _   _
@@ -79,17 +113,27 @@ ART
     printf '%s%s  v%s%s\n' "$C_RESET" "$C_BLUE" "$VERSION" "$C_RESET"
     printf '%s------------------------------------------------------------%s\n' "$C_DIM" "$C_RESET"
 }
-section() { printf '\n%s%s== %s ==%s\n' "$C_BOLD" "$C_CYAN" "$*" "$C_RESET"; }
-note() { printf '%s[INFO]%s %s\n' "$C_BLUE" "$C_RESET" "$*"; }
+section() {
+    local line
+    printf -v line '\n%s%s== %s ==%s' "$C_BOLD" "$C_CYAN" "$*" "$C_RESET"
+    if (( LIVE )); then printf -v line '%s%s== %s ==%s' "$C_BOLD" "$C_CYAN" "$*" "$C_RESET"; ui_line "$line"; else printf '%s\n' "$line"; fi
+}
+note() {
+    local line
+    printf -v line '%s[INFO]%s %s' "$C_BLUE" "$C_RESET" "$*"
+    if (( LIVE )); then ui_line "$line"; else printf '%s\n' "$line"; fi
+}
 record() {
-    local state=$1 name=$2 detail=${3:-} color
+    local state=$1 name=$2 detail=${3:-} color line
     case $state in
         PRESENTE|INSTALLATO|OK) color=$C_GREEN;; ERRORE) color=$C_RED;;
         SALTATO|DA_ATTIVARE|ATTENZIONE|ASSENTE) color=$C_YELLOW;; *) color=$C_CYAN;;
     esac
     detail=${detail//$'\n'/; }; detail=${detail//$'\t'/ }
     ROWS+=("$state"$'\t'"$name"$'\t'"$detail")
-    printf '%s%-13s%s %s%s\n' "$color" "[$state]" "$C_RESET" "$name" "${detail:+ - $detail}"
+    printf -v line '%s%s%-13s%s %s%s' "$PROGRESS_TAG" "$color" "[$state]" "$C_RESET" "$name" "${detail:+ - $detail}"
+    PROGRESS_TAG=''
+    if (( LIVE )); then ui_line "$line"; else printf '%s\n' "$line"; fi
 }
 root() {
     if (( ! USE_SUDO )); then sudo -v || return 1; USE_SUDO=1; fi
@@ -556,8 +600,11 @@ run_catalog() {
     for row in "${CATALOG[@]}"; do
         category=${row%%|*}; selected "$mode" "$category" || continue
         if [[ $category != "$last" ]]; then section "${category^^}"; last=$category; fi
-        ((count+=1)); printf '%s[%02d/%02d]%s ' "$C_DIM" "$count" "$total" "$C_RESET"
+        ((count+=1))
+        printf -v PROGRESS_TAG '%s[%02d/%02d]%s ' "$C_DIM" "$count" "$total" "$C_RESET"
+        if (( ! LIVE )); then printf '%s' "$PROGRESS_TAG"; fi
         process_row "$row"
+        PROGRESS_TAG=''
     done
 }
 verify_all() {
@@ -623,20 +670,26 @@ out.append('</ul><h2>Log</h2><p>'+esc(l)+'</p></main></html>')
 Path(p).write_text(''.join(out),encoding='utf-8')
 PY
     if [[ $? == 0 ]]; then note "Report HTML: $REPORT"; else record ERRORE Report 'Impossibile generare HTML'; fi
-    local row state n=0 errors=0
+    local row state n=0 errors=0 line
     for row in "${ROWS[@]}"; do state=${row%%$'\t'*}; ((n+=1)); [[ $state == ERRORE ]] && ((errors+=1)); done
     local -A counts=()
     for row in "${ROWS[@]}"; do state=${row%%$'\t'*}; counts[$state]=$(( ${counts[$state]:-0} + 1 )); done
-    printf '\n%sRisultati: %d | Errori: %d%s\n' "$C_BOLD" "$n" "$errors" "$C_RESET"
-    printf '%sPresenti: %d | Installati: %d | OK: %d%s\n' "$C_GREEN" "${counts[PRESENTE]:-0}" "${counts[INSTALLATO]:-0}" "${counts[OK]:-0}" "$C_RESET"
-    printf '%sSaltati: %d | Da attivare: %d | Attenzione: %d%s\n' "$C_YELLOW" "${counts[SALTATO]:-0}" "${counts[DA_ATTIVARE]:-0}" "${counts[ATTENZIONE]:-0}" "$C_RESET"
-    printf '%sPianificati: %d | Assenti: %d%s\n' "$C_CYAN" "${counts[PIANIFICATO]:-0}" "${counts[ASSENTE]:-0}" "$C_RESET"
+    printf -v line '%sRisultati: %d | Errori: %d%s' "$C_BOLD" "$n" "$errors" "$C_RESET"
+    if (( LIVE )); then ui_line "$line"; else printf '\n%s\n' "$line"; fi
+    printf -v line '%sPresenti: %d | Installati: %d | OK: %d%s' "$C_GREEN" "${counts[PRESENTE]:-0}" "${counts[INSTALLATO]:-0}" "${counts[OK]:-0}" "$C_RESET"
+    if (( LIVE )); then ui_line "$line"; else printf '%s\n' "$line"; fi
+    printf -v line '%sSaltati: %d | Da attivare: %d | Attenzione: %d%s' "$C_YELLOW" "${counts[SALTATO]:-0}" "${counts[DA_ATTIVARE]:-0}" "${counts[ATTENZIONE]:-0}" "$C_RESET"
+    if (( LIVE )); then ui_line "$line"; else printf '%s\n' "$line"; fi
+    printf -v line '%sPianificati: %d | Assenti: %d%s' "$C_CYAN" "${counts[PIANIFICATO]:-0}" "${counts[ASSENTE]:-0}" "$C_RESET"
+    if (( LIVE )); then ui_line "$line"; else printf '%s\n' "$line"; fi
     (( RESTART_NEEDED )) && note 'GNOME: logout/login per applicare le estensioni.'
     (( errors == 0 ))
 }
 start_run() {
     ROWS=(); DOWNLOADS=(); GNOME_BACKUP=''; RESTART_NEEDED=0; FLATPAK_READY=0; SNAP_READY=0; DOTNET_READY=0
+    UI_LINES=(); PROGRESS_TAG=''
     RUN_ID="$(date +%Y%m%d-%H%M%S)-$$-$RANDOM"; REPORT="$REPORTS/report-$RUN_ID.html"
+    (( LIVE )) && ui_paint
 }
 perform() {
     local mode=$1; start_run
@@ -650,11 +703,23 @@ perform() {
     report
 }
 menu() {
-    local choice mode
+    local choice mode line
     while true; do
-        printf '\n%s%s  MENU PRINCIPALE%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET"
-        printf '%s\n' '  1. Installazione completa' '  2. Sviluppo' '  3. Desktop' '  4. Rete / container' '  5. Aggiorna sistema' '  6. Controlla aggiornamenti' '  7. Inventario' '  8. Backup GNOME' '  9. Solo GNOME' ' 10. Dry-run' '  0. Esci'
-        read -rp '  Scelta > ' choice || return 0
+        if (( LIVE )); then
+            UI_LINES=()
+            printf -v line '%s%s  MENU PRINCIPALE%s' "$C_BOLD" "$C_CYAN" "$C_RESET"
+            UI_LINES+=("$line")
+            UI_LINES+=('  1. Installazione completa' '  2. Sviluppo' '  3. Desktop' '  4. Rete / container' '  5. Aggiorna sistema' '  6. Controlla aggiornamenti' '  7. Inventario' '  8. Backup GNOME' '  9. Solo GNOME' ' 10. Dry-run' '  0. Esci')
+            UI_TRIM=0
+            ui_paint
+            UI_TRIM=1
+            printf '  Scelta > ' >"$TTY"
+            read -r choice <"$TTY" || return 0
+        else
+            printf '\n%s%s  MENU PRINCIPALE%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET"
+            printf '%s\n' '  1. Installazione completa' '  2. Sviluppo' '  3. Desktop' '  4. Rete / container' '  5. Aggiorna sistema' '  6. Controlla aggiornamenti' '  7. Inventario' '  8. Backup GNOME' '  9. Solo GNOME' ' 10. Dry-run' '  0. Esci'
+            read -rp '  Scelta > ' choice || return 0
+        fi
         DRY=0
         case $choice in 1) mode=all;; 2) mode=development;; 3) mode=desktop;; 4) mode=network;; 5) mode=update;; 6) mode=updates;; 7) mode=verify;; 8) mode=backup;; 9) mode=gnome;; 10) mode=all; DRY=1;; 0) return 0;; *) note 'Scelta non valida'; continue;; esac
         perform "$mode" || true
@@ -662,7 +727,7 @@ menu() {
 }
 usage() { printf '%s\n' "Uso: $0 [--all|--development|--desktop|--network|--gnome|--verify|--updates|--update|--backup|--list] [--dry-run]"; }
 main() {
-    local mode=menu arg
+    local mode=menu arg line cmd
     for arg in "$@"; do
         case $arg in --help|-h) usage; return 0;; --version) echo "$APP $VERSION"; return 0;; --list) mode=list;; --dry-run) DRY=1;; --all|--development|--desktop|--network|--gnome|--verify|--updates|--update|--backup) mode=${arg#--};; *) usage; return 2;; esac
     done
@@ -671,16 +736,29 @@ main() {
     if (( EUID == 0 )); then echo 'Non eseguire come root.' >&2; return 1; fi
     if ! command -v rpm >/dev/null || [[ $(rpm -E %fedora) != 45 || $(uname -m) != x86_64 ]]; then echo 'Serve Fedora 45 x86_64 Workstation.' >&2; return 1; fi
     if [[ -e /run/ostree-booted ]]; then echo 'Fedora Atomic non supportata.' >&2; return 1; fi
-    local cmd; for cmd in dnf sudo curl python3 flock tee timeout; do command -v "$cmd" >/dev/null || { echo "Comando mancante: $cmd" >&2; return 1; }; done
+    for cmd in dnf sudo curl python3 flock tee timeout; do command -v "$cmd" >/dev/null || { echo "Comando mancante: $cmd" >&2; return 1; }; done
     if (( DRY )) && [[ $mode == update || $mode == updates || $mode == backup ]]; then echo '--dry-run non supportato con --update/--updates/--backup.'; return 2; fi
     if (( DRY )) && [[ $mode == menu ]]; then mode=all; fi
     mkdir -p "$INSTALLERS" "$LOGS" "$REPORTS" "$CACHE" || return 1
     exec 9> "$ROOT/.bob.lock" || return 1
     flock -n 9 || { echo 'Bob e gia in esecuzione.'; return 1; }
     LOG="$LOGS/bob-$(date +%Y%m%d-%H%M%S)-$$.log"
-    exec > >(tee -a "$LOG") 2>&1
-    trap 'printf "\nInterrotto. Log: %s\n" "$LOG"; exit 130' INT
-    header; note "Cartella: $ROOT"; note "Catalogo: $CATALOG_FILE"; note "Log: $LOG"
+    if [[ -t 1 && -w $TTY ]]; then
+        LIVE=1
+        exec >>"$LOG" 2>&1
+        trap 'printf "\nInterrotto. Log: %s\n" "$LOG" >"$TTY"; exit 130' INT
+        STICKY=()
+        printf -v line '%s[INFO]%s Cartella: %s' "$C_BLUE" "$C_RESET" "$ROOT"; STICKY+=("$line")
+        printf -v line '%s[INFO]%s Catalogo: %s' "$C_BLUE" "$C_RESET" "$CATALOG_FILE"; STICKY+=("$line")
+        printf -v line '%s[INFO]%s Log: %s' "$C_BLUE" "$C_RESET" "$LOG"; STICKY+=("$line")
+        UI_LINES=()
+        header
+    else
+        LIVE=0
+        exec > >(tee -a "$LOG") 2>&1
+        trap 'printf "\nInterrotto. Log: %s\n" "$LOG"; exit 130' INT
+        header; note "Cartella: $ROOT"; note "Catalogo: $CATALOG_FILE"; note "Log: $LOG"
+    fi
     [[ $mode == menu ]] && { menu; return; }
     perform "$mode"
 }
