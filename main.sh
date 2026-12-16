@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# BobHasAnewLinuxDistro 2.1.3
+# BobHasAnewLinuxDistro 2.2.0
 set -uo pipefail
 umask 077
 APP=BobHasAnewLinuxDistro
-VERSION=2.1.3
+VERSION=2.2.0
 ROOT="${BOB_ROOT:-$HOME/Downloads/Installers/$APP}"
 INSTALLERS="$ROOT/installers"; LOGS="$ROOT/logs"; REPORTS="$ROOT/reports"; CACHE="$ROOT/cache"
-export PATH="$HOME/.local/bin:$HOME/.local/share/fnm:$HOME/.dotnet:$HOME/development/flutter/bin:$PATH"
+export PATH="$HOME/.local/bin:$PATH"
 DRY=0; COLOR=0; USE_SUDO=0
 [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]] && COLOR=1
 C_RESET='' C_GREEN='' C_RED='' C_YELLOW='' C_CYAN='' C_BLUE='' C_DIM='' C_BOLD=''
@@ -17,7 +17,9 @@ fi
 ROWS=(); DOWNLOADS=(); DETAIL=''; GNOME_MAJOR=''; GNOME_BACKUP=''; FNM_READY=0; DOTNET_READY=0
 FLATPAK_READY=0; SNAP_READY=0; RESTART_NEEDED=0
 LOG=''; REPORT=''
-LIVE=0; TTY=/dev/tty; UI_LINES=(); STICKY=(); PROGRESS_TAG=''; UI_TRIM=1
+LIVE=0; TTY=/dev/tty; UI_LINES=(); HEADER_META=''; PROGRESS_TAG=''; UI_TRIM=1
+DISTRO_FAMILY=''; PKG_BIN=''
+MENU_MODES=(); MENU_LABELS=()
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 CATALOG_FILE="${BOB_CATALOG:-$SCRIPT_DIR/catalog.json}"
@@ -25,14 +27,19 @@ CATALOG=()
 
 ui_paint() {
     (( LIVE )) || return 0
-    local rows max n start=0 line
+    local rows cols max n start=0 line left right pad
     local -a view=()
     rows=$(stty size <"$TTY" 2>/dev/null | awk '{print $1}')
-    rows=${rows:-24}
-    max=$((rows - ${#STICKY[@]} - 10))
+    cols=$(stty size <"$TTY" 2>/dev/null | awk '{print $2}')
+    rows=${rows:-24}; cols=${cols:-80}
+    max=$((rows - 10))
     (( max < 8 )) && max=8
     n=${#UI_LINES[@]}
     if (( UI_TRIM && n > max )); then start=$((n - max)); view=("${UI_LINES[@]:$start}"); else view=("${UI_LINES[@]}"); fi
+    left="  v$VERSION"
+    right=$HEADER_META
+    pad=$(( cols - ${#left} - ${#right} ))
+    (( pad < 2 )) && pad=2
     {
         printf '\033[H\033[2J\033[3J'
         printf '%s%s' "$C_CYAN" "$C_BOLD"
@@ -44,9 +51,9 @@ ui_paint() {
  |____/ \___/|_.__/|_| |_|\__,_|___/\__,_|_| \_|\___| \_/\_/
                  LINUX DISTRO
 ART
-        printf '%s%s  v%s%s\n' "$C_RESET" "$C_BLUE" "$VERSION" "$C_RESET"
+        printf '%s%s%s%s%*s%s%s%s\n' "$C_RESET" "$C_BLUE" "$left" "$C_RESET" "$pad" '' "$C_DIM" "$right" "$C_RESET"
         printf '%s------------------------------------------------------------%s\n' "$C_DIM" "$C_RESET"
-        for line in "${STICKY[@]}" "${view[@]}"; do printf '%s\n' "$line"; done
+        for line in "${view[@]}"; do printf '%s\n' "$line"; done
     } >"$TTY"
 }
 ui_line() {
@@ -55,12 +62,36 @@ ui_line() {
     if (( LIVE )); then UI_LINES+=("$line"); ui_paint; fi
 }
 
+detect_distro() {
+    local id like
+    DISTRO_FAMILY=''; PKG_BIN=''
+    [[ -r /etc/os-release ]] || return 1
+    id=$(. /etc/os-release; printf '%s' "$ID")
+    like=$(. /etc/os-release; printf '%s' "${ID_LIKE:-}")
+    case " $like $id " in
+        *' fedora '*|*' rhel '*|*' centos '*|*' rocky '*|*' alma '*) DISTRO_FAMILY=fedora; PKG_BIN=dnf;;
+        *' debian '*|*' ubuntu '*) DISTRO_FAMILY=debian; PKG_BIN=apt-get;;
+        *' arch '*) DISTRO_FAMILY=arch; PKG_BIN=pacman;;
+        *)
+            case $id in
+                fedora|rhel|centos|rocky|almalinux) DISTRO_FAMILY=fedora; PKG_BIN=dnf;;
+                debian|ubuntu|linuxmint|pop) DISTRO_FAMILY=debian; PKG_BIN=apt-get;;
+                arch|manjaro|endeavouros) DISTRO_FAMILY=arch; PKG_BIN=pacman;;
+                *) return 1;;
+            esac
+            ;;
+    esac
+    [[ -n $DISTRO_FAMILY && -n $PKG_BIN ]]
+}
+
 load_catalog() {
     local file=${1:-$CATALOG_FILE}
     [[ -f $file ]] || { echo "Catalogo mancante: $file" >&2; return 1; }
-    mapfile -t CATALOG < <(python3 - "$file" <<'PY'
-import json, sys
+    [[ -n $DISTRO_FAMILY ]] || { echo 'Distro non rilevata.' >&2; return 1; }
+    mapfile -t CATALOG < <(DISTRO_FAMILY="$DISTRO_FAMILY" python3 - "$file" <<'PY'
+import json, os, sys
 path = sys.argv[1]
+family = os.environ["DISTRO_FAMILY"]
 try:
     data = json.load(open(path, encoding="utf-8"))
 except (OSError, ValueError) as e:
@@ -71,6 +102,7 @@ if not isinstance(items, list) or not items:
     print("Catalogo vuoto o malformato", file=sys.stderr)
     sys.exit(1)
 required = ("category", "name", "method")
+out_count = 0
 for i, it in enumerate(items, 1):
     if not isinstance(it, dict):
         print(f"Voce {i}: oggetto non valido", file=sys.stderr)
@@ -80,24 +112,56 @@ for i, it in enumerate(items, 1):
         if not isinstance(val, str) or not val or "|" in val:
             print(f"Voce {i}: campo {key} non valido", file=sys.stderr)
             sys.exit(1)
-    fields = []
-    for key in ("category", "name", "method", "target", "extra", "alt"):
-        val = it.get(key, "")
-        if val is None:
-            val = ""
-        if not isinstance(val, str):
-            print(f"Voce {i}: campo {key} non valido", file=sys.stderr)
+    distros = it.get("distros")
+    if distros is not None:
+        if not isinstance(distros, list) or not all(isinstance(x, str) for x in distros):
+            print(f"Voce {i}: distros non valido", file=sys.stderr)
             sys.exit(1)
-        fields.append(val)
-    if it["method"] != "manual" and not fields[3]:
+        if family not in distros:
+            continue
+    method = it["method"]
+    if method == "dnf":
+        method = "pkg"
+    target = it.get("target", "") or ""
+    targets = it.get("targets")
+    if targets is not None:
+        if not isinstance(targets, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in targets.items()):
+            print(f"Voce {i}: targets non valido", file=sys.stderr)
+            sys.exit(1)
+        if family in targets:
+            target = targets[family]
+        elif not target:
+            continue
+    extra = it.get("extra", "") or ""
+    alt = it.get("alt", "") or ""
+    archive = it.get("archive")
+    if archive is not None:
+        if not isinstance(archive, dict):
+            print(f"Voce {i}: archive non valido", file=sys.stderr)
+            sys.exit(1)
+        for key in ("page", "file_regex", "url_template", "binary", "id"):
+            if not isinstance(archive.get(key), str) or not archive[key]:
+                print(f"Voce {i}: archive.{key} obbligatorio", file=sys.stderr)
+                sys.exit(1)
+        extra = json.dumps(archive, ensure_ascii=False, separators=(",", ":"))
+        if "|" in extra:
+            print(f"Voce {i}: archive non puo contenere |", file=sys.stderr)
+            sys.exit(1)
+    if not isinstance(target, str) or not isinstance(extra, str) or not isinstance(alt, str):
+        print(f"Voce {i}: campi stringa non validi", file=sys.stderr)
+        sys.exit(1)
+    if method != "manual" and not target:
         print(f"Voce {i}: target obbligatorio", file=sys.stderr)
         sys.exit(1)
-    print("|".join(fields))
+    print("|".join([it["category"], it["name"], method, target, extra, alt]))
+    out_count += 1
+if out_count == 0:
+    print("Nessuna voce per questa distro", file=sys.stderr)
+    sys.exit(1)
 PY
     ) || return 1
     ((${#CATALOG[@]} > 0)) || { echo 'Catalogo vuoto.' >&2; return 1; }
 }
-
 
 header() {
     if (( LIVE )); then ui_paint; return; fi
@@ -110,8 +174,9 @@ header() {
  |____/ \___/|_.__/|_| |_|\__,_|___/\__,_|_| \_|\___| \_/\_/
                  LINUX DISTRO
 ART
-    printf '%s%s  v%s%s\n' "$C_RESET" "$C_BLUE" "$VERSION" "$C_RESET"
-    printf '%s------------------------------------------------------------%s\n' "$C_DIM" "$C_RESET"
+    printf '%s%s  v%s%s' "$C_RESET" "$C_BLUE" "$VERSION" "$C_RESET"
+    [[ -n $HEADER_META ]] && printf '%s  %s%s' "$C_DIM" "$HEADER_META" "$C_RESET"
+    printf '\n%s------------------------------------------------------------%s\n' "$C_DIM" "$C_RESET"
 }
 section() {
     local line
@@ -173,6 +238,30 @@ rpm_version() {
     done
     [[ -n $result ]] || return 1; printf '%s\n' "$result"
 }
+pkg_provider() {
+    local p=$1 out
+    case $DISTRO_FAMILY in
+        fedora) rpm_provider "$p";; 
+        debian)
+            out=$(dpkg-query -W -f='${Package} ${Version}\n' -- "$p" 2>/dev/null) || return 1
+            [[ -n $out ]] || return 1; printf '%s\n' "$out"
+            ;;
+        arch)
+            out=$(pacman -Q -- "$p" 2>/dev/null) || return 1
+            [[ -n $out ]] || return 1; printf '%s\n' "$out"
+            ;;
+        *) return 1;;
+    esac
+}
+pkg_version() {
+    local p out result=''; local -a packages
+    read -ra packages <<< "$1"
+    for p in "${packages[@]}"; do
+        out=$(pkg_provider "$p") || return 1
+        result+="${result:+; }$out"
+    done
+    [[ -n $result ]] || return 1; printf '%s\n' "$result"
+}
 flatpak_version() {
     command -v flatpak >/dev/null || return 1
     local scope out
@@ -191,8 +280,9 @@ snap_version() {
     awk 'NR==2 {print "Snap " $2; found=1} END {exit !found}' <<< "$out"
 }
 command_version() {
-    local path version=''; path=$(command -v "$1" 2>/dev/null) || return 1
-    case $1 in claude) version=$(timeout 12 "$path" --version 2>/dev/null | head -n 1) || true;; esac
+    local path version=''
+    path=$(command -v "$1" 2>/dev/null) || return 1
+    version=$(timeout 12 "$path" --version 2>/dev/null | head -n 1) || true
     printf '%s%s\n' "$path" "${version:+ ($version)}"
 }
 probe_any() {
@@ -255,10 +345,11 @@ service_status() {
 detect() {
     local method=$1 target=$2 extra=$3 alt=$4
     case $method in
-        dnf|repo|repo_file) rpm_version "$target" && return 0;;
+        pkg|dnf) pkg_version "$target" && return 0;;
+        repo|repo_file) [[ $DISTRO_FAMILY == fedora ]] || return 1; rpm_version "$target" && return 0;;
         flatpak) flatpak_version "$target" && return 0;;
         snap) snap_version "$target" && return 0;;
-        rpm_url) rpm_version "$target" && return 0;;
+        rpm_url) [[ $DISTRO_FAMILY == fedora ]] || return 1; rpm_version "$target" && return 0;;
         script|archive|appimage) probe_any "$target" && return 0;;
         node) node_lts_version && return 0;;
         dotnet) dotnet_version "$target" && return 0;;
@@ -269,12 +360,19 @@ detect() {
     esac
     [[ -n $alt ]] && probe_any "$alt"
 }
-install_dnf() {
+install_pkg() {
     local p; local -a packages missing=()
     read -ra packages <<< "$1"
-    for p in "${packages[@]}"; do rpm_provider "$p" >/dev/null || missing+=("$p"); done
-    ((${#missing[@]}==0)) || root dnf install -y "${missing[@]}"
+    for p in "${packages[@]}"; do pkg_provider "$p" >/dev/null || missing+=("$p"); done
+    ((${#missing[@]}==0)) && return 0
+    case $DISTRO_FAMILY in
+        fedora) root dnf install -y "${missing[@]}";;
+        debian) root apt-get update -y && root DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}";;
+        arch) root pacman -Sy --noconfirm --needed "${missing[@]}";;
+        *) return 1;;
+    esac
 }
+install_dnf() { install_pkg "$@"; }
 repo_enabled() { root dnf repolist --enabled 2>/dev/null | awk -v id="$1" '$1==id {found=1} END {exit !found}'; }
 ensure_repo() {
     local id=$1 base=$2 key=$3 tmp
@@ -289,30 +387,32 @@ ensure_repo() {
     rm -f -- "$tmp"; return "$rc"
 }
 install_repo() {
+    [[ $DISTRO_FAMILY == fedora ]] || { DETAIL='Metodo repo solo RPM'; return 20; }
     local id base key; IFS=';' read -r id base key <<< "$2"
-    ensure_repo "$id" "$base" "$key" && install_dnf "$1"
+    ensure_repo "$id" "$base" "$key" && install_pkg "$1"
 }
 install_repo_file() {
+    [[ $DISTRO_FAMILY == fedora ]] || { DETAIL='Metodo repo_file solo RPM'; return 20; }
     local id url; IFS=';' read -r id url <<< "$2"
     if ! repo_enabled "$id"; then
-        install_dnf dnf-plugins-core || return 1
+        install_pkg dnf-plugins-core || return 1
         if grep -Fqx "[$id]" /etc/yum.repos.d/*.repo 2>/dev/null; then
             note "Repository $id presente ma disabilitato"; return 1
         fi
         root dnf config-manager addrepo "--from-repofile=$url" || return 1
     fi
-    install_dnf "$1"
+    install_pkg "$1"
 }
 ensure_flatpak() {
     (( FLATPAK_READY )) && return 0
-    install_dnf flatpak || return 1
+    install_pkg flatpak || return 1
     root flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo || return 1
     FLATPAK_READY=1
 }
 install_flatpak() { ensure_flatpak && root flatpak install --system -y --noninteractive flathub "$1"; }
 ensure_snap() {
     (( SNAP_READY )) && return 0
-    install_dnf snapd || return 1
+    install_pkg snapd || return 1
     root systemctl enable --now snapd.socket || return 1
     root timeout 120 snap wait system seed.loaded || return 1
     SNAP_READY=1
@@ -332,6 +432,7 @@ install_script() {
     if [[ $scope == root ]]; then root bash "$INSTALLERS/$file"; else bash "$INSTALLERS/$file" && add_path "$HOME/.local/bin"; fi
 }
 install_rpm_url() {
+    [[ $DISTRO_FAMILY == fedora ]] || { DETAIL='Metodo rpm_url solo RPM'; return 20; }
     local url file key actual; IFS=';' read -r url file key <<< "$2"
     fetch "$url" "$file" || return 1
     actual=$(rpm -qp --qf '%{NAME}' "$INSTALLERS/$file" 2>/dev/null) || return 1
@@ -373,7 +474,7 @@ install_dotnet() {
 install_git() {
     local url branch relative bin dir; IFS=';' read -r url branch relative bin <<< "$2"
     dir="$HOME/$relative"
-    install_dnf git || return 1
+    install_pkg git || return 1
     mkdir -p "$(dirname "$dir")" || return 1
     if [[ -d $dir ]]; then
         [[ -x $dir/$bin/$1 ]] || { note "Directory gia' esistente: $dir"; return 1; }
@@ -384,35 +485,72 @@ install_git() {
 }
 install_composer() {
     local bin
-    install_dnf composer || return 1
+    install_pkg composer || return 1
     composer global require "$1" --no-interaction || return 1
     bin=$(composer global config bin-dir --absolute 2>/dev/null) || return 1
     add_path "$bin"
 }
 install_archive() {
-        local page url file sha stage binary dest version
-    page=$(fetch_text "$2") || return 1
-    file=$(grep -oE 'reaper[0-9]+_linux_x86_64\.tar\.xz' <<< "$page" | awk 'NR==1 {print; exit}')
+    local cfg page file_regex url_template binary_name app_id desktop_name categories
+    local page_html url file sha stage binary dest version major
+    cfg=$2
+    [[ $cfg == \{* ]] || { DETAIL='archive richiede oggetto JSON in catalogo'; return 1; }
+    eval "$(python3 - "$cfg" <<'PY'
+import json, shlex, sys
+c = json.loads(sys.argv[1])
+for k, env in (
+    ("page", "page"),
+    ("file_regex", "file_regex"),
+    ("url_template", "url_template"),
+    ("binary", "binary_name"),
+    ("id", "app_id"),
+    ("desktop_name", "desktop_name"),
+    ("categories", "categories"),
+):
+    val = c.get(k, "")
+    if k == "desktop_name" and not val:
+        val = c.get("id", "")
+    if k == "categories" and not val:
+        val = "Utility;"
+    print(f"{env}={shlex.quote(val)}")
+PY
+)" || return 1
+    [[ -n $page && -n $file_regex && -n $url_template && -n $binary_name && -n $app_id ]] || return 1
+    page_html=$(fetch_text "$page") || return 1
+    file=$(printf '%s' "$page_html" | python3 -c 'import re,sys; p=re.compile(sys.argv[1]); m=p.search(sys.stdin.read());
+print(m.group(0) if m else ""); sys.exit(0 if m else 1)' "$file_regex") || return 1
     [[ -n $file ]] || return 1
-    sha=$(python3 -c 'import re,sys; s=sys.stdin.read(); p=re.search(r"sha256sum\s+"+re.escape(sys.argv[1])+r"\s*<[^>]*>\s*([0-9a-f]{64})",s,re.I) or re.search(re.escape(sys.argv[1])+r"[^0-9a-fA-F]{1,200}([0-9a-f]{64})",s); print(p.group(1) if p else "")' "$file" <<< "$page")
+    sha=$(python3 -c 'import re,sys; s=sys.stdin.read(); p=re.search(r"sha256sum\s+"+re.escape(sys.argv[1])+r"\s*<[^>]*>\s*([0-9a-f]{64})",s,re.I) or re.search(re.escape(sys.argv[1])+r"[^0-9a-fA-F]{1,200}([0-9a-f]{64})",s); print(p.group(1) if p else "")' "$file" <<< "$page_html")
     if [[ ! $sha =~ ^[a-fA-F0-9]{64}$ ]]; then
-        sha=$(python3 -c 'import re,sys,html; s=html.unescape(re.sub(r"<[^>]+>"," ",sys.stdin.read())); m=re.search(r"sha256sum\s+"+re.escape(sys.argv[1])+r"\s+([a-fA-F0-9]{64})",s); print(m.group(1) if m else "")' "$file" <<< "$page")
+        sha=$(python3 -c 'import re,sys,html; s=html.unescape(re.sub(r"<[^>]+>"," ",sys.stdin.read())); m=re.search(r"sha256sum\s+"+re.escape(sys.argv[1])+r"\s+([a-fA-F0-9]{64})",s); print(m.group(1) if m else "")' "$file" <<< "$page_html")
     fi
     [[ $sha =~ ^[a-fA-F0-9]{64}$ ]] || { note 'SHA256 non trovato'; return 1; }
-    version=${file#reaper}; version=${version%%_*}; url="https://www.reaper.fm/files/${version:0:1}.x/$file"
+    version=$(python3 -c 'import re,sys; m=re.search(r"(\d+(?:[._]\d+)*)", sys.argv[1]); print(m.group(1).replace(".","") if m else "")' "$file")
+    [[ -n $version ]] || version=unknown
+    major=${version:0:1}
+    url=${url_template//\{file\}/$file}
+    url=${url//\{version\}/$version}
+    url=${url//\{major\}/$major}
     fetch "$url" "$file" || return 1
     printf '%s  %s\n' "$sha" "$INSTALLERS/$file" | sha256sum -c - || return 1
-    stage=$(mktemp -d "$CACHE/reaper.XXXXXX") || return 1
-    if ! tar -xJf "$INSTALLERS/$file" -C "$stage"; then rm -rf -- "$stage"; return 1; fi
-    binary=$(find "$stage" -type f -name reaper -perm /111 -print -quit)
+    stage=$(mktemp -d "$CACHE/archive.XXXXXX") || return 1
+    case $file in
+        *.tar.xz) tar -xJf "$INSTALLERS/$file" -C "$stage" || { rm -rf -- "$stage"; return 1; };;
+        *.tar.gz|*.tgz) tar -xzf "$INSTALLERS/$file" -C "$stage" || { rm -rf -- "$stage"; return 1; };;
+        *.tar.bz2) tar -xjf "$INSTALLERS/$file" -C "$stage" || { rm -rf -- "$stage"; return 1; };;
+        *.zip) unzip -q "$INSTALLERS/$file" -d "$stage" || { rm -rf -- "$stage"; return 1; };;
+        *) rm -rf -- "$stage"; DETAIL='Formato archivio non supportato'; return 1;;
+    esac
+    binary=$(find "$stage" -type f -name "$binary_name" -perm /111 -print -quit)
     if [[ -z $binary ]]; then rm -rf -- "$stage"; return 1; fi
-    dest="$HOME/.local/opt/reaper-$version"
+    dest="$HOME/.local/opt/$app_id-$version"
     mkdir -p "$HOME/.local/opt" "$HOME/.local/bin" "$HOME/.local/share/applications" || return 1
     [[ ! -e $dest ]] || { note "Directory gia' esistente: $dest"; rm -rf -- "$stage"; return 1; }
     mv -- "$stage" "$dest" || return 1
     binary="$dest/${binary#"$stage/"}"
-    ln -sfn "$binary" "$HOME/.local/bin/reaper" || return 1
-    write_desktop REAPER reaper "$HOME/.local/bin/reaper" 'AudioVideo;Audio;'
+    ln -sfn "$binary" "$HOME/.local/bin/$app_id" || return 1
+    add_path "$HOME/.local/bin" || true
+    write_desktop "$desktop_name" "$app_id" "$HOME/.local/bin/$app_id" "$categories"
 }
 write_desktop() {
     local name=$1 id=$2 binary=$3 categories=$4
@@ -577,7 +715,7 @@ process_row() {
     DETAIL=''
     note "Installazione: $name ($method)"
     case $method in
-        dnf) install_dnf "$target";; repo) install_repo "$target" "$extra";; repo_file) install_repo_file "$target" "$extra";;
+        pkg|dnf) install_pkg "$target";; repo) install_repo "$target" "$extra";; repo_file) install_repo_file "$target" "$extra";;
         flatpak) install_flatpak "$target";; snap) install_snap "$target" "$extra";;
         script) install_script "$target" "$extra";; rpm_url) install_rpm_url "$target" "$extra";;
         node) install_node "$extra";; dotnet) install_dotnet "$target" "$extra";;
@@ -592,7 +730,7 @@ process_row() {
 }
 selected() {
     local mode=$1 category=$2
-    [[ $mode == all || ( $category == base && $mode != gnome ) || $mode == "$category" || ( $mode == desktop && $category == gnome-apps ) || ( $mode == gnome && $category == gnome-apps ) ]]
+    [[ $mode == all || ( $category == base && $mode != gnome && $mode != gnome-apps ) || $mode == "$category" || ( $mode == desktop && $category == gnome-apps ) || ( $mode == gnome && $category == gnome-apps ) ]]
 }
 run_catalog() {
     local mode=$1 row category last='' count=0 total=0
@@ -620,7 +758,12 @@ verify_all() {
 }
 update_system() {
     section 'AGGIORNAMENTI'
-    root dnf upgrade --refresh -y && record OK 'DNF aggiornamento' || record ERRORE 'DNF aggiornamento'
+    case $DISTRO_FAMILY in
+        fedora) root dnf upgrade --refresh -y && record OK 'DNF aggiornamento' || record ERRORE 'DNF aggiornamento';;
+        debian) root apt-get update -y && root DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && record OK 'APT aggiornamento' || record ERRORE 'APT aggiornamento';;
+        arch) root pacman -Syu --noconfirm && record OK 'Pacman aggiornamento' || record ERRORE 'Pacman aggiornamento';;
+        *) record ERRORE 'Aggiornamento' "famiglia $DISTRO_FAMILY";;
+    esac
     if command -v flatpak >/dev/null; then
         root flatpak update --system -y --noninteractive && record OK 'Flatpak sistema' || record ERRORE 'Flatpak sistema'
         flatpak update --user -y --noninteractive && record OK 'Flatpak utente' || record ERRORE 'Flatpak utente'
@@ -628,16 +771,33 @@ update_system() {
     if command -v snap >/dev/null; then root snap refresh && record OK 'Snap aggiornamento' || record ERRORE 'Snap aggiornamento'; fi
 }
 check_updates() {
-    local rc scope file
+    local rc scope file label=PKG
     section 'CONTROLLO AGGIORNAMENTI'
     if sudo -v; then
         USE_SUDO=1
-        root dnf check-upgrade --refresh > "$CACHE/dnf-updates.txt" 2>&1; rc=$?
+        case $DISTRO_FAMILY in
+            fedora)
+                label=DNF
+                root dnf check-upgrade --refresh > "$CACHE/pkg-updates.txt" 2>&1; rc=$?
+                ;;
+            debian)
+                label=APT
+                root apt-get update -y > "$CACHE/pkg-updates.txt" 2>&1
+                root apt-get -s upgrade >> "$CACHE/pkg-updates.txt" 2>&1; rc=$?
+                if grep -q '^Inst ' "$CACHE/pkg-updates.txt" 2>/dev/null; then rc=100; elif (( rc == 0 )); then rc=0; fi
+                ;;
+            arch)
+                label=Pacman
+                root pacman -Qu > "$CACHE/pkg-updates.txt" 2>&1; rc=$?
+                if [[ -s $CACHE/pkg-updates.txt ]]; then rc=100; elif (( rc == 1 )); then rc=0; fi
+                ;;
+            *) rc=1; printf 'Famiglia non supportata\n' > "$CACHE/pkg-updates.txt";;
+        esac
     else
-        rc=1; printf 'Autenticazione sudo non riuscita\n' > "$CACHE/dnf-updates.txt"
+        rc=1; printf 'Autenticazione sudo non riuscita\n' > "$CACHE/pkg-updates.txt"
     fi
-    case $rc in 0) record OK DNF 'Nessun aggiornamento disponibile';; 100) record ATTENZIONE DNF 'Aggiornamenti disponibili';; *) record ERRORE DNF "Controllo: codice $rc";; esac
-    cat "$CACHE/dnf-updates.txt"
+    case $rc in 0) record OK "$label" 'Nessun aggiornamento disponibile';; 100) record ATTENZIONE "$label" 'Aggiornamenti disponibili';; *) record ERRORE "$label" "Controllo: codice $rc";; esac
+    cat "$CACHE/pkg-updates.txt"
     if command -v flatpak >/dev/null; then
         for scope in system user; do
             file="$CACHE/flatpak-$scope-updates.txt"
@@ -683,6 +843,8 @@ PY
     printf -v line '%sPianificati: %d | Assenti: %d%s' "$C_CYAN" "${counts[PIANIFICATO]:-0}" "${counts[ASSENTE]:-0}" "$C_RESET"
     if (( LIVE )); then ui_line "$line"; else printf '%s\n' "$line"; fi
     (( RESTART_NEEDED )) && note 'GNOME: logout/login per applicare le estensioni.'
+    refresh_header_meta
+    (( LIVE )) && ui_paint
     (( errors == 0 ))
 }
 start_run() {
@@ -694,22 +856,103 @@ start_run() {
 perform() {
     local mode=$1; start_run
     case $mode in
-        all|development|desktop|network|gnome)
+        verify) verify_all;;
+        updates) check_updates;;
+        update) update_system;;
+        backup) backup_gnome;;
+        all)
             run_catalog "$mode"
-            if [[ $mode == all ]] && (( ! DRY )); then check_updates; fi;;
-        verify) verify_all;; updates) check_updates;; update) update_system;; backup) backup_gnome;;
-        *) return 2;;
+            if (( ! DRY )); then check_updates; fi
+            ;;
+        *)
+            run_catalog "$mode"
+            ;;
     esac
     report
 }
+category_label() {
+    case $1 in
+        development) printf 'Sviluppo';;
+        desktop) printf 'Desktop';;
+        network) printf 'Rete / container';;
+        gnome) printf 'Solo GNOME';;
+        gnome-apps) printf 'App GNOME';;
+        base) printf 'Base';;
+        *) printf '%s' "$1";;
+    esac
+}
+
+catalog_categories() {
+    local row cat
+    local -A seen=()
+    for row in "${CATALOG[@]}"; do
+        cat=${row%%|*}
+        [[ -n $cat && -z ${seen[$cat]+x} ]] || continue
+        seen[$cat]=1
+        printf '%s\n' "$cat"
+    done
+}
+
+catalog_has_category() {
+    local want=$1 row
+    for row in "${CATALOG[@]}"; do
+        [[ ${row%%|*} == "$want" ]] && return 0
+    done
+    return 1
+}
+
+build_menu() {
+    local cat n=1 line label
+    MENU_MODES=(); MENU_LABELS=()
+    MENU_MODES+=("all"); MENU_LABELS+=("Installazione completa")
+    while IFS= read -r cat; do
+        [[ $cat == base || $cat == gnome-apps ]] && continue
+        label=$(category_label "$cat")
+        MENU_MODES+=("$cat"); MENU_LABELS+=("$label")
+    done < <(catalog_categories | LC_ALL=C sort)
+    if catalog_has_category gnome-apps && ! catalog_has_category desktop && ! catalog_has_category gnome; then
+        MENU_MODES+=("gnome-apps"); MENU_LABELS+=("$(category_label gnome-apps)")
+    fi
+    MENU_MODES+=("update"); MENU_LABELS+=("Aggiorna sistema")
+    MENU_MODES+=("updates"); MENU_LABELS+=("Controlla aggiornamenti")
+    MENU_MODES+=("verify"); MENU_LABELS+=("Inventario")
+    if catalog_has_category gnome || catalog_has_category gnome-apps; then
+        MENU_MODES+=("backup"); MENU_LABELS+=("Backup GNOME")
+    fi
+    MENU_MODES+=("dry"); MENU_LABELS+=("Dry-run")
+}
+
+refresh_header_meta() {
+    HEADER_META="$DISTRO_FAMILY/$PKG_BIN"
+    [[ -n ${REPORT:-} ]] && HEADER_META+="  ${REPORT##*/}"
+}
+
+pause_for_menu() {
+    local line
+    refresh_header_meta
+    if (( LIVE )); then
+        printf -v line '%s[INFO]%s Invio per tornare al menu' "$C_BLUE" "$C_RESET"
+        ui_line "$line"
+        read -r _ <"$TTY" || true
+    else
+        read -rp 'Invio per tornare al menu... ' _ || true
+    fi
+}
+
 menu() {
-    local choice mode line
+    local choice mode line i n
     while true; do
+        build_menu
+        n=${#MENU_MODES[@]}
         if (( LIVE )); then
             UI_LINES=()
             printf -v line '%s%s  MENU PRINCIPALE%s' "$C_BOLD" "$C_CYAN" "$C_RESET"
             UI_LINES+=("$line")
-            UI_LINES+=('  1. Installazione completa' '  2. Sviluppo' '  3. Desktop' '  4. Rete / container' '  5. Aggiorna sistema' '  6. Controlla aggiornamenti' '  7. Inventario' '  8. Backup GNOME' '  9. Solo GNOME' ' 10. Dry-run' '  0. Esci')
+            for ((i=0; i<n; i++)); do
+                printf -v line '  %d. %s' "$((i+1))" "${MENU_LABELS[$i]}"
+                UI_LINES+=("$line")
+            done
+            UI_LINES+=('  0. Esci')
             UI_TRIM=0
             ui_paint
             UI_TRIM=1
@@ -717,26 +960,50 @@ menu() {
             read -r choice <"$TTY" || return 0
         else
             printf '\n%s%s  MENU PRINCIPALE%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET"
-            printf '%s\n' '  1. Installazione completa' '  2. Sviluppo' '  3. Desktop' '  4. Rete / container' '  5. Aggiorna sistema' '  6. Controlla aggiornamenti' '  7. Inventario' '  8. Backup GNOME' '  9. Solo GNOME' ' 10. Dry-run' '  0. Esci'
+            for ((i=0; i<n; i++)); do
+                printf '  %d. %s\n' "$((i+1))" "${MENU_LABELS[$i]}"
+            done
+            printf '  0. Esci\n'
             read -rp '  Scelta > ' choice || return 0
         fi
         DRY=0
-        case $choice in 1) mode=all;; 2) mode=development;; 3) mode=desktop;; 4) mode=network;; 5) mode=update;; 6) mode=updates;; 7) mode=verify;; 8) mode=backup;; 9) mode=gnome;; 10) mode=all; DRY=1;; 0) return 0;; *) note 'Scelta non valida'; continue;; esac
-        perform "$mode" || true
+        [[ $choice == 0 ]] && return 0
+        if [[ $choice =~ ^[1-9][0-9]*$ ]] && (( choice >= 1 && choice <= n )); then
+            mode=${MENU_MODES[choice-1]}
+            if [[ $mode == dry ]]; then mode=all; DRY=1; fi
+            perform "$mode" || true
+            pause_for_menu
+        else
+            note 'Scelta non valida'
+        fi
     done
 }
-usage() { printf '%s\n' "Uso: $0 [--all|--development|--desktop|--network|--gnome|--verify|--updates|--update|--backup|--list] [--dry-run]"; }
+usage() { printf '%s\n' "Uso: $0 [--all|--verify|--updates|--update|--backup|--list] [--category NOME] [--dry-run]" "Categorie extra: --development|--desktop|--network|--gnome o --category <categoria-catalogo>"; }
 main() {
-    local mode=menu arg line cmd
-    for arg in "$@"; do
-        case $arg in --help|-h) usage; return 0;; --version) echo "$APP $VERSION"; return 0;; --list) mode=list;; --dry-run) DRY=1;; --all|--development|--desktop|--network|--gnome|--verify|--updates|--update|--backup) mode=${arg#--};; *) usage; return 2;; esac
+    local mode=menu arg line cmd i
+    local -a argv=("$@")
+    for ((i=0; i<${#argv[@]}; i++)); do
+        arg=${argv[i]}
+        case $arg in
+            --help|-h) usage; return 0;;
+            --version) echo "$APP $VERSION"; return 0;;
+            --list) mode=list;;
+            --dry-run) DRY=1;;
+            --category)
+                ((i+1<${#argv[@]})) || { usage; return 2; }
+                mode=${argv[++i]}
+                ;;
+            --all|--development|--desktop|--network|--gnome|--gnome-apps|--verify|--updates|--update|--backup) mode=${arg#--};;
+            *) usage; return 2;;
+        esac
     done
+    if (( EUID == 0 )); then echo 'Non eseguire come root.' >&2; return 1; fi
+    if [[ -e /run/ostree-booted ]]; then echo 'Distro Atomic/ostree non supportata.' >&2; return 1; fi
+    case $(uname -m) in x86_64|amd64) ;; *) echo 'Architettura non supportata (serve x86_64).' >&2; return 1;; esac
+    detect_distro || { echo 'Distro non supportata (fedora/debian/arch).' >&2; return 1; }
+    for cmd in sudo curl python3 flock tee timeout "$PKG_BIN"; do command -v "$cmd" >/dev/null || { echo "Comando mancante: $cmd" >&2; return 1; }; done
     load_catalog || return 1
     if [[ $mode == list ]]; then printf '%s\n' "${CATALOG[@]}"; return 0; fi
-    if (( EUID == 0 )); then echo 'Non eseguire come root.' >&2; return 1; fi
-    if ! command -v rpm >/dev/null || [[ $(rpm -E %fedora) != 45 || $(uname -m) != x86_64 ]]; then echo 'Serve Fedora 45 x86_64 Workstation.' >&2; return 1; fi
-    if [[ -e /run/ostree-booted ]]; then echo 'Fedora Atomic non supportata.' >&2; return 1; fi
-    for cmd in dnf sudo curl python3 flock tee timeout; do command -v "$cmd" >/dev/null || { echo "Comando mancante: $cmd" >&2; return 1; }; done
     if (( DRY )) && [[ $mode == update || $mode == updates || $mode == backup ]]; then echo '--dry-run non supportato con --update/--updates/--backup.'; return 2; fi
     if (( DRY )) && [[ $mode == menu ]]; then mode=all; fi
     mkdir -p "$INSTALLERS" "$LOGS" "$REPORTS" "$CACHE" || return 1
@@ -747,17 +1014,18 @@ main() {
         LIVE=1
         exec >>"$LOG" 2>&1
         trap 'printf "\nInterrotto. Log: %s\n" "$LOG" >"$TTY"; exit 130' INT
-        STICKY=()
-        printf -v line '%s[INFO]%s Cartella: %s' "$C_BLUE" "$C_RESET" "$ROOT"; STICKY+=("$line")
-        printf -v line '%s[INFO]%s Catalogo: %s' "$C_BLUE" "$C_RESET" "$CATALOG_FILE"; STICKY+=("$line")
-        printf -v line '%s[INFO]%s Log: %s' "$C_BLUE" "$C_RESET" "$LOG"; STICKY+=("$line")
+        refresh_header_meta
         UI_LINES=()
+        printf 'Distro=%s Catalogo=%s Log=%s\n' "$DISTRO_FAMILY/$PKG_BIN" "$CATALOG_FILE" "$LOG"
         header
     else
         LIVE=0
         exec > >(tee -a "$LOG") 2>&1
         trap 'printf "\nInterrotto. Log: %s\n" "$LOG"; exit 130' INT
-        header; note "Cartella: $ROOT"; note "Catalogo: $CATALOG_FILE"; note "Log: $LOG"
+        refresh_header_meta
+        header
+        note "$HEADER_META"
+        note "Log: $LOG"
     fi
     [[ $mode == menu ]] && { menu; return; }
     perform "$mode"

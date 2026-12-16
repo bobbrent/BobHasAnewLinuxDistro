@@ -1,11 +1,22 @@
 {
-  "version": "2.1.3",
+  "version": "2.2.0",
   "items": [
     {
       "category": "base",
       "name": "Base tools",
-      "method": "dnf",
-      "target": "curl wget unzip zip tar gzip jq ca-certificates gnupg2 rsync file"
+      "method": "pkg",
+      "target": "curl wget ca-certificates",
+      "targets": {
+        "fedora": "curl wget ca-certificates",
+        "debian": "curl wget ca-certificates",
+        "arch": "curl wget ca-certificates"
+      }
+    },
+    {
+      "category": "desktop",
+      "name": "Example Flatpak",
+      "method": "flatpak",
+      "target": "org.gnome.Calculator"
     }
   ]
 }
