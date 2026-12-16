@@ -273,7 +273,7 @@ record() {
         PRESENT|INSTALLED|OK) color=$C_GREEN;; ERROR) color=$C_RED;;
         SKIPPED|ACTIVATE|WARN|MISSING) color=$C_YELLOW;; *) color=$C_CYAN;;
     esac
-    detail=${detail//$'\n'/; }; detail=${detail//$'\t'/ }
+    detail=${detail//$'\r'/ }; detail=${detail//$'\n'/; }; detail=${detail//$'\t'/ }
     ROWS+=("$state"$'\t'"$name"$'\t'"$detail")
     printf -v line '%s%s%-13s%s %s%s' "$PROGRESS_TAG" "$color" "[$state]" "$C_RESET" "$name" "${detail:+ - $detail}"
     PROGRESS_TAG=''
@@ -361,7 +361,8 @@ snap_version() {
 command_version() {
     local path version=''
     path=$(command -v "$1" 2>/dev/null) || return 1
-    version=$(timeout 12 "$path" --version 2>/dev/null | head -n 1) || true
+    version=$(timeout 12 "$path" --version 2>/dev/null | tr -d '\r' | head -n 1) || true
+    version=${version//$'\n'/ }
     printf '%s%s\n' "$path" "${version:+ ($version)}"
 }
 probe_any() {
@@ -1086,7 +1087,13 @@ report() {
 import sys,html,collections,datetime
 from pathlib import Path
 r,d,p,v,l=sys.argv[1:]; esc=html.escape
-rows=[line.split('\t',2) for line in Path(r).read_text().splitlines() if line]; counts=collections.Counter(x[0] for x in rows)
+rows=[]
+for line in Path(r).read_text().splitlines():
+    if not line: continue
+    parts=line.split('\t',2)
+    if len(parts)!=3: continue
+    rows.append(parts)
+counts=collections.Counter(x[0] for x in rows)
 css='''*{box-sizing:border-box}body{margin:0;background:#101827;color:#e5edf8;font:15px system-ui}main{max-width:1100px;margin:auto;padding:32px}h1{color:#67e8f9;margin:0}h2{font-size:19px;color:#a5d9fa}small{color:#9baac0}.stats{display:flex;flex-wrap:wrap;gap:12px;margin:26px 0}.stat{background:#1b293d;padding:15px 20px;border-radius:12px}.num{font-size:27px;font-weight:700}table{border-collapse:collapse;width:100%;background:#172438}td,th{text-align:left;padding:12px;border-bottom:1px solid #30415b;overflow-wrap:anywhere}th{color:#9bc9e9}.PRESENT,.INSTALLED,.OK{color:#86efac}.ERROR{color:#fca5a5}.SKIPPED,.ACTIVATE,.WARN,.MISSING{color:#fcd34d}.PLANNED{color:#93c5fd}li{overflow-wrap:anywhere}'''
 out=['<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Bob - Report</title><style>'+css+'</style><main><h1>BobHasAnewLinuxDistro</h1><p>Version '+esc(v)+' | '+esc(datetime.datetime.now().astimezone().isoformat(timespec='seconds'))+'</p><div class="stats">']
 for state,n in sorted(counts.items()): out.append(f'<div class="stat"><div class="num {esc(state)}">{n}</div>{esc(state)}</div>')
