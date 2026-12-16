@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# BobHasAnewLinuxDistro 2.2.0
+# BobHasAnewLinuxDistro 2.2.2
 set -uo pipefail
 umask 077
 APP=BobHasAnewLinuxDistro
-VERSION=2.2.0
+VERSION=2.2.2
 ROOT="${BOB_ROOT:-$HOME/Downloads/Installers/$APP}"
 INSTALLERS="$ROOT/installers"; LOGS="$ROOT/logs"; REPORTS="$ROOT/reports"; CACHE="$ROOT/cache"
 export PATH="$HOME/.local/bin:$PATH"
@@ -120,6 +120,14 @@ for i, it in enumerate(items, 1):
         if family not in distros:
             continue
     method = it["method"]
+    known = {
+        "pkg", "dnf", "flatpak", "snap", "repo", "repo_file", "rpm_url",
+        "script", "node", "dotnet", "git", "composer", "archive", "appimage",
+        "service", "gnome", "manual",
+    }
+    if method not in known:
+        print(f"Voce {i}: metodo sconosciuto: {method}", file=sys.stderr)
+        sys.exit(1)
     if method == "dnf":
         method = "pkg"
     target = it.get("target", "") or ""
@@ -740,7 +748,6 @@ run_catalog() {
         if [[ $category != "$last" ]]; then section "${category^^}"; last=$category; fi
         ((count+=1))
         printf -v PROGRESS_TAG '%s[%02d/%02d]%s ' "$C_DIM" "$count" "$total" "$C_RESET"
-        if (( ! LIVE )); then printf '%s' "$PROGRESS_TAG"; fi
         process_row "$row"
         PROGRESS_TAG=''
     done
@@ -978,7 +985,97 @@ menu() {
         fi
     done
 }
-usage() { printf '%s\n' "Uso: $0 [--all|--verify|--updates|--update|--backup|--list] [--category NOME] [--dry-run]" "Categorie extra: --development|--desktop|--network|--gnome o --category <categoria-catalogo>"; }
+self_test() {
+    local fail=0 row category name method target extra alt mode
+    local tmp root_save catalog_save installers_save logs_save reports_save cache_save
+    pass() { printf '%s[OK]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+    fail_msg() { printf '%s[FAIL]%s %s\n' "$C_RED" "$C_RESET" "$*"; fail=1; }
+    skip() { printf '%s[SKIP]%s %s\n' "$C_YELLOW" "$C_RESET" "$*"; }
+
+    printf '%s%sBob self-test%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET"
+    detect_distro || fail_msg 'detect_distro'
+    [[ -n $DISTRO_FAMILY && -n $PKG_BIN ]] && pass "distro $DISTRO_FAMILY ($PKG_BIN)" || fail_msg 'distro vars'
+
+    load_catalog "$SCRIPT_DIR/catalog.example.json" || fail_msg 'load catalog.example.json'
+    ((${#CATALOG[@]} > 0)) && pass "example items=${#CATALOG[@]}" || fail_msg 'example empty'
+    build_menu
+    ((${#MENU_MODES[@]} >= 4)) && pass "menu modes=${#MENU_MODES[@]}" || fail_msg "menu too small (${#MENU_MODES[@]})"
+
+    for row in "${CATALOG[@]}"; do
+        parse_row "$row" || { fail_msg "parse_row example: $row"; continue; }
+        case $method in
+            pkg|flatpak|snap|repo|repo_file|rpm_url|script|node|dotnet|git|composer|archive|appimage|service|gnome|manual) ;;
+            *) fail_msg "metodo non gestito: $method ($name)";;
+        esac
+    done
+
+    if [[ -f $SCRIPT_DIR/catalog.json ]]; then
+        load_catalog "$SCRIPT_DIR/catalog.json" || fail_msg 'load catalog.json'
+        pass "catalog.json items=${#CATALOG[@]}"
+        for row in "${CATALOG[@]}"; do
+            parse_row "$row" || { fail_msg "parse_row catalog: ${row:0:80}"; continue; }
+        done
+        build_menu
+        local m
+        for m in all verify update updates dry; do
+            local found=0 i
+            for ((i=0; i<${#MENU_MODES[@]}; i++)); do
+                [[ ${MENU_MODES[i]} == "$m" ]] && found=1
+            done
+            (( found )) || fail_msg "menu manca $m"
+        done
+        pass "menu utility presenti"
+    else
+        skip 'catalog.json assente: salto test profilo personale'
+    fi
+
+    # Idempotenza rilevamento: due detect sullo stesso target pkg di base
+    load_catalog "$SCRIPT_DIR/catalog.example.json" || true
+    if ((${#CATALOG[@]} > 0)); then
+        parse_row "${CATALOG[0]}"
+        local a b
+        a=$(detect "$method" "$target" "$extra" "$alt" || true)
+        b=$(detect "$method" "$target" "$extra" "$alt" || true)
+        [[ $a == "$b" ]] && pass 'detect idempotente' || fail_msg "detect non stabile: [$a] vs [$b]"
+    fi
+
+    # Dry-run non interattivo su example (senza LIVE)
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/bob-selftest.XXXXXX") || {
+        fail_msg 'mktemp'
+        printf '%s%sSELF-TEST FAILED%s\n' "$C_BOLD" "$C_RED" "$C_RESET"
+        return 1
+    }
+    root_save=$ROOT
+    catalog_save=$CATALOG_FILE
+    installers_save=$INSTALLERS; logs_save=$LOGS; reports_save=$REPORTS; cache_save=$CACHE
+    ROOT=$tmp/root
+    CATALOG_FILE=$SCRIPT_DIR/catalog.example.json
+    if mkdir -p "$ROOT/installers" "$ROOT/logs" "$ROOT/reports" "$ROOT/cache"; then
+        INSTALLERS=$ROOT/installers; LOGS=$ROOT/logs; REPORTS=$ROOT/reports; CACHE=$ROOT/cache
+        LIVE=0; DRY=1; ROWS=(); DOWNLOADS=()
+        load_catalog "$CATALOG_FILE" || fail_msg 'reload example for dry-run'
+        start_run
+        run_catalog all
+        report || true
+        ((${#ROWS[@]} > 0)) && pass "dry-run rows=${#ROWS[@]}" || fail_msg 'dry-run senza righe'
+        [[ -f $REPORT ]] && pass "report generato" || fail_msg 'report mancante'
+    else
+        fail_msg 'tmpdir'
+    fi
+    ROOT=$root_save
+    CATALOG_FILE=$catalog_save
+    INSTALLERS=$installers_save; LOGS=$logs_save; REPORTS=$reports_save; CACHE=$cache_save
+    rm -rf -- "$tmp"
+
+    if (( fail == 0 )); then
+        printf '%s%sSELF-TEST OK%s\n' "$C_BOLD" "$C_GREEN" "$C_RESET"
+        return 0
+    fi
+    printf '%s%sSELF-TEST FAILED%s\n' "$C_BOLD" "$C_RED" "$C_RESET"
+    return 1
+}
+
+usage() { printf '%s\n' "Uso: $0 [--all|--verify|--updates|--update|--backup|--list|--self-test] [--category NOME] [--dry-run]" "Categorie extra: --development|--desktop|--network|--gnome o --category <categoria-catalogo>"; }
 main() {
     local mode=menu arg line cmd i
     local -a argv=("$@")
@@ -988,6 +1085,7 @@ main() {
             --help|-h) usage; return 0;;
             --version) echo "$APP $VERSION"; return 0;;
             --list) mode=list;;
+            --self-test) mode=self-test;;
             --dry-run) DRY=1;;
             --category)
                 ((i+1<${#argv[@]})) || { usage; return 2; }
@@ -1002,6 +1100,16 @@ main() {
     case $(uname -m) in x86_64|amd64) ;; *) echo 'Architettura non supportata (serve x86_64).' >&2; return 1;; esac
     detect_distro || { echo 'Distro non supportata (fedora/debian/arch).' >&2; return 1; }
     for cmd in sudo curl python3 flock tee timeout "$PKG_BIN"; do command -v "$cmd" >/dev/null || { echo "Comando mancante: $cmd" >&2; return 1; }; done
+    if [[ $mode == self-test ]]; then
+        COLOR=1
+        [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]] || COLOR=0
+        if (( COLOR )); then
+            C_RESET=$'\e[0m'; C_GREEN=$'\e[92m'; C_RED=$'\e[91m'; C_YELLOW=$'\e[93m'
+            C_CYAN=$'\e[96m'; C_BLUE=$'\e[94m'; C_DIM=$'\e[2m'; C_BOLD=$'\e[1m'
+        fi
+        self_test
+        return
+    fi
     load_catalog || return 1
     if [[ $mode == list ]]; then printf '%s\n' "${CATALOG[@]}"; return 0; fi
     if (( DRY )) && [[ $mode == update || $mode == updates || $mode == backup ]]; then echo '--dry-run non supportato con --update/--updates/--backup.'; return 2; fi

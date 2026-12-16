@@ -2,3 +2,4 @@ BobHasAnewLinuxDistro-*.sh
 .cursor
 .claude
 catalog.json
+tests/
