@@ -1,0 +1,11 @@
+{
+  "version": "2.1.2",
+  "items": [
+    {
+      "category": "base",
+      "name": "Base tools",
+      "method": "dnf",
+      "target": "curl wget unzip zip tar gzip jq ca-certificates gnupg2 rsync file"
+    }
+  ]
+}

@@ -1,0 +1,688 @@
+#!/usr/bin/env bash
+# BobHasAnewLinuxDistro 2.1.2
+set -uo pipefail
+umask 077
+APP=BobHasAnewLinuxDistro
+VERSION=2.1.2
+ROOT="${BOB_ROOT:-$HOME/Downloads/Installers/$APP}"
+INSTALLERS="$ROOT/installers"; LOGS="$ROOT/logs"; REPORTS="$ROOT/reports"; CACHE="$ROOT/cache"
+export PATH="$HOME/.local/bin:$HOME/.local/share/fnm:$HOME/.dotnet:$HOME/development/flutter/bin:$PATH"
+DRY=0; COLOR=0; USE_SUDO=0
+[[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]] && COLOR=1
+C_RESET='' C_GREEN='' C_RED='' C_YELLOW='' C_CYAN='' C_BLUE='' C_DIM='' C_BOLD=''
+if (( COLOR )); then
+    C_RESET=$'\e[0m'; C_GREEN=$'\e[92m'; C_RED=$'\e[91m'; C_YELLOW=$'\e[93m'
+    C_CYAN=$'\e[96m'; C_BLUE=$'\e[94m'; C_DIM=$'\e[2m'; C_BOLD=$'\e[1m'
+fi
+ROWS=(); DOWNLOADS=(); DETAIL=''; GNOME_MAJOR=''; GNOME_BACKUP=''; FNM_READY=0; DOTNET_READY=0
+FLATPAK_READY=0; SNAP_READY=0; RESTART_NEEDED=0
+LOG=''; REPORT=''
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+CATALOG_FILE="${BOB_CATALOG:-$SCRIPT_DIR/catalog.json}"
+CATALOG=()
+
+load_catalog() {
+    local file=${1:-$CATALOG_FILE}
+    [[ -f $file ]] || { echo "Catalogo mancante: $file" >&2; return 1; }
+    mapfile -t CATALOG < <(python3 - "$file" <<'PY'
+import json, sys
+path = sys.argv[1]
+try:
+    data = json.load(open(path, encoding="utf-8"))
+except (OSError, ValueError) as e:
+    print(f"JSON non valido: {e}", file=sys.stderr)
+    sys.exit(1)
+items = data.get("items") if isinstance(data, dict) else data
+if not isinstance(items, list) or not items:
+    print("Catalogo vuoto o malformato", file=sys.stderr)
+    sys.exit(1)
+required = ("category", "name", "method")
+for i, it in enumerate(items, 1):
+    if not isinstance(it, dict):
+        print(f"Voce {i}: oggetto non valido", file=sys.stderr)
+        sys.exit(1)
+    for key in required:
+        val = it.get(key)
+        if not isinstance(val, str) or not val or "|" in val:
+            print(f"Voce {i}: campo {key} non valido", file=sys.stderr)
+            sys.exit(1)
+    fields = []
+    for key in ("category", "name", "method", "target", "extra", "alt"):
+        val = it.get(key, "")
+        if val is None:
+            val = ""
+        if not isinstance(val, str):
+            print(f"Voce {i}: campo {key} non valido", file=sys.stderr)
+            sys.exit(1)
+        fields.append(val)
+    if it["method"] != "manual" and not fields[3]:
+        print(f"Voce {i}: target obbligatorio", file=sys.stderr)
+        sys.exit(1)
+    print("|".join(fields))
+PY
+    ) || return 1
+    ((${#CATALOG[@]} > 0)) || { echo 'Catalogo vuoto.' >&2; return 1; }
+}
+
+
+header() {
+    printf '\n%s%s' "$C_CYAN" "$C_BOLD"
+    cat <<'ART'
+  ____        _     _   _                 _   _
+ | __ )  ___ | |__ | | | | __ _ ___  __ _| \ | | _____      __
+ |  _ \ / _ \| '_ \| |_| |/ _` / __|/ _` |  \| |/ _ \ \ /\ / /
+ | |_) | (_) | |_) |  _  | (_| \__ \ (_| | |\  |  __/\ V  V /
+ |____/ \___/|_.__/|_| |_|\__,_|___/\__,_|_| \_|\___| \_/\_/
+                 LINUX DISTRO
+ART
+    printf '%s%s  v%s%s\n' "$C_RESET" "$C_BLUE" "$VERSION" "$C_RESET"
+    printf '%s------------------------------------------------------------%s\n' "$C_DIM" "$C_RESET"
+}
+section() { printf '\n%s%s== %s ==%s\n' "$C_BOLD" "$C_CYAN" "$*" "$C_RESET"; }
+note() { printf '%s[INFO]%s %s\n' "$C_BLUE" "$C_RESET" "$*"; }
+record() {
+    local state=$1 name=$2 detail=${3:-} color
+    case $state in
+        PRESENTE|INSTALLATO|OK) color=$C_GREEN;; ERRORE) color=$C_RED;;
+        SALTATO|DA_ATTIVARE|ATTENZIONE|ASSENTE) color=$C_YELLOW;; *) color=$C_CYAN;;
+    esac
+    detail=${detail//$'\n'/; }; detail=${detail//$'\t'/ }
+    ROWS+=("$state"$'\t'"$name"$'\t'"$detail")
+    printf '%s%-13s%s %s%s\n' "$color" "[$state]" "$C_RESET" "$name" "${detail:+ - $detail}"
+}
+root() {
+    if (( ! USE_SUDO )); then sudo -v || return 1; USE_SUDO=1; fi
+        ( umask 022; sudo "$@" )
+}
+fetch() {
+    local url=$1 file=$2 tmp
+    [[ $url == https://* ]] || return 1
+    tmp=$(mktemp "$INSTALLERS/.download.XXXXXX") || return 1
+    if curl --proto '=https' --proto-redir '=https' -fLsS --retry 3 --connect-timeout 15 --max-time 900 "$url" -o "$tmp" && [[ -s $tmp ]] && mv -f -- "$tmp" "$INSTALLERS/$file"; then
+        DOWNLOADS+=("$file <- $url"); note "Scaricato: $file"; return 0
+    fi
+    rm -f -- "$tmp"; return 1
+}
+fetch_text() { curl --proto '=https' --proto-redir '=https' -fLsS --retry 2 --connect-timeout 15 --max-time 60 "$@"; }
+add_path() {
+    local path=$1 line
+    [[ $path == "$HOME/"* ]] || return 1
+    printf -v line 'export PATH=%q:"$PATH"' "$path"
+    touch "$HOME/.bashrc" || return 1
+    grep -Fxq -- "$line" "$HOME/.bashrc" || grep -Fq -- "export PATH=\"$path:\$PATH\"" "$HOME/.bashrc" || printf '\n# Bob PATH\n%s\n' "$line" >> "$HOME/.bashrc" || return 1
+    case ":$PATH:" in *":$path:"*) ;; *) export PATH="$path:$PATH";; esac
+}
+rpm_provider() {
+    local p=$1 out format='%{NAME} %{VERSION}-%{RELEASE}\n'
+    out=$(rpm -q --qf "$format" -- "$p" 2>/dev/null) ||
+        out=$(rpm -q --whatprovides --qf "$format" -- "$p" 2>/dev/null) || return 1
+    [[ -n $out ]] || return 1
+    printf '%s\n' "$out"
+}
+rpm_version() {
+    local p out result='' ; local -a packages
+    read -ra packages <<< "$1"
+    for p in "${packages[@]}"; do
+        out=$(rpm_provider "$p") || return 1
+        result+="${result:+; }$out"
+    done
+    [[ -n $result ]] || return 1; printf '%s\n' "$result"
+}
+flatpak_version() {
+    command -v flatpak >/dev/null || return 1
+    local scope out
+    for scope in --user --system; do
+        if flatpak info "$scope" "$1" >/dev/null 2>&1; then
+            out=$(flatpak info "$scope" --show-version "$1" 2>/dev/null || true)
+            printf 'Flatpak %s %s\n' "${scope#--}" "${out:-installato}"; return 0
+        fi
+    done
+    return 1
+}
+snap_version() {
+    command -v snap >/dev/null || return 1
+    local out
+    out=$(timeout 12 snap list "$1" 2>/dev/null) || return 1
+    awk 'NR==2 {print "Snap " $2; found=1} END {exit !found}' <<< "$out"
+}
+command_version() {
+    local path version=''; path=$(command -v "$1" 2>/dev/null) || return 1
+    case $1 in claude) version=$(timeout 12 "$path" --version 2>/dev/null | head -n 1) || true;; esac
+    printf '%s%s\n' "$path" "${version:+ ($version)}"
+}
+probe_any() {
+    local spec=$1 p kind value out; local -a probes
+    IFS=',' read -ra probes <<< "$spec"
+    for p in "${probes[@]}"; do
+        kind=${p%%:*}; value=${p#*:}
+        case $kind in
+            rpm) out=$(rpm_version "$value") && { printf '%s\n' "$out"; return 0; };;
+            flatpak) out=$(flatpak_version "$value") && { printf '%s\n' "$out"; return 0; };;
+            snap) out=$(snap_version "$value") && { printf '%s\n' "$out"; return 0; };;
+            cmd) out=$(command_version "$value") && { printf '%s\n' "$out"; return 0; };;
+        esac
+    done
+    return 1
+}
+fnm_env() {
+    command -v fnm >/dev/null || return 1
+    local env; env=$(fnm env --shell bash) || return 1
+    eval "$env" || return 1
+    fnm use default >/dev/null 2>&1 || true
+    FNM_READY=1
+}
+node_lts_version() {
+    local expr='process.release.lts ? process.version + " LTS (" + process.release.lts + ")" : ""' out
+    if command -v node >/dev/null && command -v npm >/dev/null; then
+        out=$(node -p "$expr" 2>/dev/null) && [[ -n $out ]] && { printf '%s\n' "$out"; return 0; }
+    fi
+    command -v fnm >/dev/null || return 1
+    out=$(fnm exec --using=default node -p "$expr" 2>/dev/null) || return 1
+    [[ -n $out ]] && fnm exec --using=default npm --version >/dev/null 2>&1 || return 1
+    printf '%s\n' "$out"
+}
+dotnet_version() {
+    local channel=$1 bin out
+    for bin in "$HOME/.dotnet/dotnet" /usr/bin/dotnet "$(command -v dotnet 2>/dev/null || true)"; do
+        [[ -x $bin ]] || continue
+        out=$("$bin" --list-sdks 2>/dev/null | awk -v p="$channel." 'index($1,p)==1')
+        [[ -n $out ]] && { printf '%s\n' "$out"; return 0; }
+    done
+    return 1
+}
+composer_version() { composer global show "$1" --no-interaction --no-ansi 2>/dev/null | awk '/^versions[[:space:]]*:/ {print; found=1} END {exit !found}'; }
+ext_metadata() {
+    local uuid=$1 base
+    for base in "${XDG_DATA_HOME:-$HOME/.local/share}" /usr/local/share /usr/share; do
+        [[ -f $base/gnome-shell/extensions/$uuid/metadata.json ]] && { printf '%s\n' "$base/gnome-shell/extensions/$uuid/metadata.json"; return 0; }
+    done
+    return 1
+}
+ext_version() {
+    local file; file=$(ext_metadata "$1") || return 1
+    python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); assert j["uuid"]==sys.argv[2]; print("versione",j.get("version-name",j.get("version","?")))' "$file" "$1" 2>/dev/null
+}
+service_status() {
+    local scope=$1 unit=$2; local -a args=()
+    [[ $scope == user ]] && args+=(--user)
+    systemctl "${args[@]}" is-enabled --quiet "$unit" 2>/dev/null && systemctl "${args[@]}" is-active --quiet "$unit" 2>/dev/null && printf 'attivo\n'
+}
+detect() {
+    local method=$1 target=$2 extra=$3 alt=$4
+    case $method in
+        dnf|repo|repo_file) rpm_version "$target" && return 0;;
+        flatpak) flatpak_version "$target" && return 0;;
+        snap) snap_version "$target" && return 0;;
+        rpm_url) rpm_version "$target" && return 0;;
+        script|archive|appimage) probe_any "$target" && return 0;;
+        node) node_lts_version && return 0;;
+        dotnet) dotnet_version "$target" && return 0;;
+        git) command_version "$target" && return 0;;
+        composer) composer_version "$target" && return 0;;
+        gnome) ext_version "$target" && return 0;;
+        service) service_status "$extra" "$target" && return 0;;
+    esac
+    [[ -n $alt ]] && probe_any "$alt"
+}
+install_dnf() {
+    local p; local -a packages missing=()
+    read -ra packages <<< "$1"
+    for p in "${packages[@]}"; do rpm_provider "$p" >/dev/null || missing+=("$p"); done
+    ((${#missing[@]}==0)) || root dnf install -y "${missing[@]}"
+}
+repo_enabled() { root dnf repolist --enabled 2>/dev/null | awk -v id="$1" '$1==id {found=1} END {exit !found}'; }
+ensure_repo() {
+    local id=$1 base=$2 key=$3 tmp
+    repo_enabled "$id" && return 0
+        if grep -Fqx "[$id]" /etc/yum.repos.d/*.repo 2>/dev/null; then
+        note "Repository $id presente ma disabilitato"; return 1
+    fi
+    [[ $id =~ ^[A-Za-z0-9._-]+$ && $base == https://* && $key == https://* ]] || return 1
+    tmp=$(mktemp "$CACHE/repo.XXXXXX") || return 1
+    printf '[%s]\nname=%s\nbaseurl=%s\nenabled=1\ngpgcheck=1\ngpgkey=%s\n' "$id" "$id" "$base" "$key" > "$tmp"
+    root install -m 0644 "$tmp" "/etc/yum.repos.d/bob-$id.repo"; local rc=$?
+    rm -f -- "$tmp"; return "$rc"
+}
+install_repo() {
+    local id base key; IFS=';' read -r id base key <<< "$2"
+    ensure_repo "$id" "$base" "$key" && install_dnf "$1"
+}
+install_repo_file() {
+    local id url; IFS=';' read -r id url <<< "$2"
+    if ! repo_enabled "$id"; then
+        install_dnf dnf-plugins-core || return 1
+        if grep -Fqx "[$id]" /etc/yum.repos.d/*.repo 2>/dev/null; then
+            note "Repository $id presente ma disabilitato"; return 1
+        fi
+        root dnf config-manager addrepo "--from-repofile=$url" || return 1
+    fi
+    install_dnf "$1"
+}
+ensure_flatpak() {
+    (( FLATPAK_READY )) && return 0
+    install_dnf flatpak || return 1
+    root flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo || return 1
+    FLATPAK_READY=1
+}
+install_flatpak() { ensure_flatpak && root flatpak install --system -y --noninteractive flathub "$1"; }
+ensure_snap() {
+    (( SNAP_READY )) && return 0
+    install_dnf snapd || return 1
+    root systemctl enable --now snapd.socket || return 1
+    root timeout 120 snap wait system seed.loaded || return 1
+    SNAP_READY=1
+}
+install_snap() {
+    local -a opts=(); read -ra opts <<< "$2"
+    ensure_snap || return 1
+    if [[ " $2 " == *' --classic '* && ! -e /snap && ! -L /snap ]]; then
+        root ln -s /var/lib/snapd/snap /snap || return 1
+    fi
+    root snap install "$1" "${opts[@]}"
+}
+install_script() {
+    local url file scope; IFS=';' read -r url file scope <<< "$2"
+    fetch "$url" "$file" || return 1
+    bash -n "$INSTALLERS/$file" || return 1
+    if [[ $scope == root ]]; then root bash "$INSTALLERS/$file"; else bash "$INSTALLERS/$file" && add_path "$HOME/.local/bin"; fi
+}
+install_rpm_url() {
+    local url file key actual; IFS=';' read -r url file key <<< "$2"
+    fetch "$url" "$file" || return 1
+    actual=$(rpm -qp --qf '%{NAME}' "$INSTALLERS/$file" 2>/dev/null) || return 1
+    [[ $actual == "$1" ]] || return 1
+    if [[ -n $key ]]; then
+        fetch "$key" "$1-signing-key.asc" || return 1
+        root rpm --import "$INSTALLERS/$1-signing-key.asc" || return 1
+    fi
+        root dnf install -y --setopt=localpkg_gpgcheck=1 "$INSTALLERS/$file"
+}
+install_node() {
+    if ! command -v fnm >/dev/null; then
+        fetch "$1" fnm-install.sh && bash -n "$INSTALLERS/fnm-install.sh" && bash "$INSTALLERS/fnm-install.sh" --skip-shell || return 1
+    fi
+    export PATH="$HOME/.local/share/fnm:$PATH"
+    fnm_env || return 1
+    fnm install --lts && fnm default lts-latest && fnm use default || return 1
+    local marker='# Bob FNM initialization'
+    touch "$HOME/.bashrc" || return 1
+    if ! grep -Fxq "$marker" "$HOME/.bashrc"; then
+        cat >> "$HOME/.bashrc" <<'FNM'
+# Bob FNM initialization
+export PATH="$HOME/.local/share/fnm:$PATH"
+if command -v fnm >/dev/null 2>&1; then eval "$(fnm env --use-on-cd --shell bash)"; fi
+FNM
+    fi
+}
+install_dotnet() {
+    local channel=$1 url=$2
+    if (( ! DOTNET_READY )); then
+        fetch "$url" dotnet-install.sh && bash -n "$INSTALLERS/dotnet-install.sh" || return 1
+        DOTNET_READY=1
+    fi
+    bash "$INSTALLERS/dotnet-install.sh" --channel "$channel" --install-dir "$HOME/.dotnet" || return 1
+    add_path "$HOME/.dotnet" || return 1
+    grep -Eq '^export DOTNET_ROOT=' "$HOME/.bashrc" || printf '\nexport DOTNET_ROOT="$HOME/.dotnet"\n' >> "$HOME/.bashrc"
+    export DOTNET_ROOT="$HOME/.dotnet"
+}
+install_git() {
+    local url branch relative bin dir; IFS=';' read -r url branch relative bin <<< "$2"
+    dir="$HOME/$relative"
+    install_dnf git || return 1
+    mkdir -p "$(dirname "$dir")" || return 1
+    if [[ -d $dir ]]; then
+        [[ -x $dir/$bin/$1 ]] || { note "Directory gia' esistente: $dir"; return 1; }
+    else
+        git clone --depth 1 --branch "$branch" "$url" "$dir" || return 1
+    fi
+    add_path "$dir/$bin"
+}
+install_composer() {
+    local bin
+    install_dnf composer || return 1
+    composer global require "$1" --no-interaction || return 1
+    bin=$(composer global config bin-dir --absolute 2>/dev/null) || return 1
+    add_path "$bin"
+}
+install_archive() {
+        local page url file sha stage binary dest version
+    page=$(fetch_text "$2") || return 1
+    file=$(grep -oE 'reaper[0-9]+_linux_x86_64\.tar\.xz' <<< "$page" | awk 'NR==1 {print; exit}')
+    [[ -n $file ]] || return 1
+    sha=$(python3 -c 'import re,sys; s=sys.stdin.read(); p=re.search(r"sha256sum\s+"+re.escape(sys.argv[1])+r"\s*<[^>]*>\s*([0-9a-f]{64})",s,re.I) or re.search(re.escape(sys.argv[1])+r"[^0-9a-fA-F]{1,200}([0-9a-f]{64})",s); print(p.group(1) if p else "")' "$file" <<< "$page")
+    if [[ ! $sha =~ ^[a-fA-F0-9]{64}$ ]]; then
+        sha=$(python3 -c 'import re,sys,html; s=html.unescape(re.sub(r"<[^>]+>"," ",sys.stdin.read())); m=re.search(r"sha256sum\s+"+re.escape(sys.argv[1])+r"\s+([a-fA-F0-9]{64})",s); print(m.group(1) if m else "")' "$file" <<< "$page")
+    fi
+    [[ $sha =~ ^[a-fA-F0-9]{64}$ ]] || { note 'SHA256 non trovato'; return 1; }
+    version=${file#reaper}; version=${version%%_*}; url="https://www.reaper.fm/files/${version:0:1}.x/$file"
+    fetch "$url" "$file" || return 1
+    printf '%s  %s\n' "$sha" "$INSTALLERS/$file" | sha256sum -c - || return 1
+    stage=$(mktemp -d "$CACHE/reaper.XXXXXX") || return 1
+    if ! tar -xJf "$INSTALLERS/$file" -C "$stage"; then rm -rf -- "$stage"; return 1; fi
+    binary=$(find "$stage" -type f -name reaper -perm /111 -print -quit)
+    if [[ -z $binary ]]; then rm -rf -- "$stage"; return 1; fi
+    dest="$HOME/.local/opt/reaper-$version"
+    mkdir -p "$HOME/.local/opt" "$HOME/.local/bin" "$HOME/.local/share/applications" || return 1
+    [[ ! -e $dest ]] || { note "Directory gia' esistente: $dest"; rm -rf -- "$stage"; return 1; }
+    mv -- "$stage" "$dest" || return 1
+    binary="$dest/${binary#"$stage/"}"
+    ln -sfn "$binary" "$HOME/.local/bin/reaper" || return 1
+    write_desktop REAPER reaper "$HOME/.local/bin/reaper" 'AudioVideo;Audio;'
+}
+write_desktop() {
+    local name=$1 id=$2 binary=$3 categories=$4
+    mkdir -p "$HOME/.local/share/applications" || return 1
+        binary=${binary//\\/\\\\}; binary=${binary//\"/\\\"}; binary=${binary//\%/%%}; binary=${binary//\$/\\\$}; binary=${binary//\`/\\\`}
+    printf '[Desktop Entry]\nName=%s\nExec="%s"\nType=Application\nTerminal=false\nCategories=%s\n' "$name" "$binary" "$categories" > "$HOME/.local/share/applications/$id.desktop"
+}
+install_appimage() {
+    local repo regex id name category json url dest asset; IFS=';' read -r repo regex id name category <<< "$2"
+    json=$(fetch_text "https://api.github.com/repos/$repo/releases/latest") || return 1
+    url=$(python3 - "$regex" "$repo" 3<<< "$json" <<'APPIMAGE_PY'
+import json, re, sys, os
+try:
+    pattern = re.compile(sys.argv[1], re.I)
+    with os.fdopen(3) as f:
+        release = json.load(f)
+    if release.get("prerelease") or release.get("draft"):
+        sys.exit(20)
+    assets = [a["browser_download_url"] for a in release["assets"] if pattern.search(a["name"])]
+    if not assets:
+        sys.exit(20)
+    if len(assets) != 1:
+        print("Asset AppImage ambiguo", file=sys.stderr)
+        sys.exit(1)
+    print(assets[0])
+except (ValueError, KeyError, TypeError, re.error) as e:
+    print(f"Release non valida: {e}", file=sys.stderr)
+    sys.exit(1)
+APPIMAGE_PY
+    ); local rc=$?
+    if (( rc == 20 )); then DETAIL='Nessun AppImage x86_64 stabile'; return 20; fi
+    (( rc == 0 )) || return 1
+    [[ $url == "https://github.com/$repo/releases/download/"* ]] || { DETAIL='URL asset inatteso'; return 1; }
+    asset=${url##*/}; fetch "$url" "$asset" || return 1
+        python3 -c 'import sys; h=open(sys.argv[1],"rb").read(12); sys.exit(not (h[:4]==b"\x7fELF" and h[8:10]==b"AI"))' "$INSTALLERS/$asset" || return 1
+    category="${category%;};"
+    dest="$HOME/.local/bin/$id"; mkdir -p "$HOME/.local/bin" || return 1
+    install -m 0755 "$INSTALLERS/$asset" "$dest" && write_desktop "$name" "$id" "$dest" "$category"
+}
+install_service() {
+    if [[ $2 == user ]]; then systemctl --user enable --now "$1"; else root systemctl enable --now "$1"; fi
+}
+
+get_gnome_major() {
+    [[ -n $GNOME_MAJOR ]] && return 0
+    GNOME_MAJOR=$(gnome-shell --version 2>/dev/null | sed -nE 's/.*GNOME Shell ([0-9]+).*/\1/p')
+    [[ $GNOME_MAJOR =~ ^[0-9]+$ ]]
+}
+backup_gnome() {
+    local dest; dest=$(mktemp -d "$ROOT/gnome-backup-$(date +%Y%m%d-%H%M%S)-XXXX") || return 1
+    command -v dconf >/dev/null && dconf dump /org/gnome/ > "$dest/gnome-settings.ini" || { record ERRORE 'Backup GNOME' "$dest"; return 1; }
+    gnome-extensions list --enabled > "$dest/enabled-extensions.txt" 2>/dev/null || true
+    GNOME_BACKUP=$dest; record OK 'Backup GNOME' "$dest"
+}
+ext_compatible() {
+    local file; file=$(ext_metadata "$1") || return 1
+    python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); sys.exit(not (m.get("uuid")==sys.argv[2] and sys.argv[3] in m.get("shell-version",[])))' "$file" "$1" "$GNOME_MAJOR" 2>/dev/null
+}
+validate_extension_zip() {
+    python3 - "$@" <<'EXT_PY'
+import json, sys, zipfile
+try:
+    with zipfile.ZipFile(sys.argv[1]) as z:
+        m = json.loads(z.read("metadata.json"))
+    if m.get("uuid") != sys.argv[2]:
+        print("UUID non corrispondente")
+        sys.exit(1)
+    versions = m.get("shell-version")
+    if not isinstance(versions, list) or not versions or not all(isinstance(v, str) for v in versions):
+        print("shell-version non valido")
+        sys.exit(1)
+    if sys.argv[3] not in versions:
+        print(f"Incompatibile con GNOME {sys.argv[3]} ({", ".join(versions)})")
+        sys.exit(20)
+    print("OK")
+except (OSError, ValueError, KeyError, TypeError, AttributeError, zipfile.BadZipFile) as e:
+    print(f"ZIP non valido: {e}")
+    sys.exit(1)
+EXT_PY
+}
+install_extension() {
+    local uuid=$1 state=$2 info path file metadata
+    get_gnome_major || { DETAIL='GNOME Shell non rilevato'; return 20; }
+    command -v gnome-extensions >/dev/null || { DETAIL='gnome-extensions non disponibile'; return 20; }
+    if [[ -n $(ext_metadata "$uuid") ]]; then
+        ext_compatible "$uuid" || { DETAIL="Presente ma incompatibile con GNOME $GNOME_MAJOR"; return 20; }
+        DETAIL="$(ext_version "$uuid")"; return 10
+    fi
+    info=$(fetch_text --get --data-urlencode "uuid=$uuid" --data-urlencode "shell_version=$GNOME_MAJOR" https://extensions.gnome.org/extension-info/) || { DETAIL='API GNOME non raggiungibile'; return 1; }
+    path=$(python3 -c 'import json,sys; j=json.load(sys.stdin); assert j.get("uuid")==sys.argv[1]; print(j.get("download_url") or "")' "$uuid" <<< "$info") || { DETAIL='Risposta API non valida'; return 1; }
+    if [[ -z $path ]]; then DETAIL="Nessuna versione compatibile con GNOME $GNOME_MAJOR"; return 20; fi
+    [[ $path == /download-extension/* || $path == /extension-data/* ]] || { DETAIL='URL download inatteso'; return 1; }
+    file="$uuid-gnome$GNOME_MAJOR.zip"; fetch "https://extensions.gnome.org$path" "$file" || return 1
+            local rc
+    metadata=$(validate_extension_zip "$INSTALLERS/$file" "$uuid" "$GNOME_MAJOR"); rc=$?
+    if (( rc != 0 )); then DETAIL="$metadata"; return "$rc"; fi
+    gnome-extensions install "$INSTALLERS/$file" || return 1
+    ext_compatible "$uuid" || { DETAIL='Installazione non verificata'; return 1; }
+    DETAIL="$(ext_version "$uuid")"; return 0
+}
+activate_extension() {
+    local uuid=$1 desired=$2
+        if [[ $desired == off ]]; then
+        local enabled_off new_off
+        enabled_off=$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null) || return 1
+        new_off=$(python3 -c 'import ast,sys; a=ast.literal_eval(sys.argv[1].removeprefix("@as ")); print(repr([x for x in a if x!=sys.argv[2]]))' "$enabled_off" "$uuid") || return 1
+        if gnome-extensions list --enabled 2>/dev/null | grep -Fxq "$uuid"; then
+            gnome-extensions disable "$uuid" || return 1
+        elif [[ $enabled_off != "$new_off" && $enabled_off != '@as []' ]]; then
+            gsettings set org.gnome.shell enabled-extensions "$new_off" || return 1
+        fi
+        return 0
+    fi
+    if [[ $(gsettings get org.gnome.shell disable-user-extensions 2>/dev/null || true) == true ]]; then
+        note 'Estensioni utente disabilitate in GNOME'
+        return 1
+    fi
+    if gnome-extensions list --enabled 2>/dev/null | grep -Fxq "$uuid"; then return 0; fi
+    gnome-extensions enable "$uuid" 2>/dev/null && return 0
+            local enabled disabled new_enabled new_disabled
+    enabled=$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null) || return 1
+    disabled=$(gsettings get org.gnome.shell disabled-extensions 2>/dev/null) || return 1
+    new_enabled=$(python3 -c 'import ast,sys; a=ast.literal_eval(sys.argv[1].removeprefix("@as ")); u=sys.argv[2]; print(repr(a+[u] if u not in a else a))' "$enabled" "$uuid") || return 1
+    new_disabled=$(python3 -c 'import ast,sys; a=ast.literal_eval(sys.argv[1].removeprefix("@as ")); print(repr([x for x in a if x!=sys.argv[2]]))' "$disabled" "$uuid") || return 1
+    gsettings set org.gnome.shell disabled-extensions "$new_disabled" && gsettings set org.gnome.shell enabled-extensions "$new_enabled" || return 1
+    RESTART_NEEDED=1; return 2
+}
+process_extension() {
+    local name=$1 uuid=$2 desired=$3 rc state detail
+    if [[ -z $GNOME_BACKUP ]]; then backup_gnome || { record SALTATO "$name" 'Backup non riuscito'; return; }; fi
+    DETAIL=''; install_extension "$uuid" "$desired"; rc=$?; detail=$DETAIL
+    case $rc in 0) state=INSTALLATO;; 10) state=PRESENTE;; 20) record SALTATO "$name" "$detail"; return;; *) record ERRORE "$name" "${detail:-installazione fallita}"; return;; esac
+    activate_extension "$uuid" "$desired"; rc=$?
+    case $rc in
+        0) record "$state" "$name" "$detail; $desired";;
+        2) record DA_ATTIVARE "$name" "$state; logout richiesto";;
+        *) record DA_ATTIVARE "$name" "$state; attivazione fallita"; RESTART_NEEDED=1;;
+    esac
+}
+
+parse_row() {
+    local rest=$1 field
+    for field in category name method target; do
+        [[ $rest == *'|'* ]] || return 1
+        printf -v "$field" '%s' "${rest%%|*}"
+        rest=${rest#*|}
+    done
+    [[ $rest == *'|'* ]] || return 1
+    extra=${rest%|*}; alt=${rest##*|}
+}
+process_row() {
+    local row=$1 category name method target extra alt installed rc=0
+    parse_row "$row" || { record ERRORE Catalogo "Riga non valida"; return; }
+    [[ $method != manual ]] || { record SALTATO "$name" "$extra"; return; }
+    if (( DRY )); then
+        if installed=$(detect "$method" "$target" "$extra" "$alt"); then record PRESENTE "$name" "$installed"; else record PIANIFICATO "$name" "$method: $target"; fi
+        return
+    fi
+    if [[ $method == gnome ]]; then process_extension "$name" "$target" "$extra"; return; fi
+    if [[ $method == node ]] && (( ! FNM_READY )) && command -v fnm >/dev/null; then fnm_env || true; fi
+    if installed=$(detect "$method" "$target" "$extra" "$alt"); then record PRESENTE "$name" "$installed"; return; fi
+    DETAIL=''
+    note "Installazione: $name ($method)"
+    case $method in
+        dnf) install_dnf "$target";; repo) install_repo "$target" "$extra";; repo_file) install_repo_file "$target" "$extra";;
+        flatpak) install_flatpak "$target";; snap) install_snap "$target" "$extra";;
+        script) install_script "$target" "$extra";; rpm_url) install_rpm_url "$target" "$extra";;
+        node) install_node "$extra";; dotnet) install_dotnet "$target" "$extra";;
+        git) install_git "$target" "$extra";; composer) install_composer "$target";;
+        archive) install_archive "$target" "$extra";; appimage) install_appimage "$target" "$extra";;
+        service) install_service "$target" "$extra";; *) record ERRORE "$name" "Metodo sconosciuto: $method"; return;;
+    esac
+    rc=$?
+    if (( rc == 20 )); then record SALTATO "$name" "${DETAIL:-Non disponibile}"; return; fi
+    if (( rc != 0 )); then record ERRORE "$name" "${DETAIL:-exit $rc}"; return; fi
+    if installed=$(detect "$method" "$target" "$extra" "$alt"); then record INSTALLATO "$name" "$installed"; else record ERRORE "$name" 'installato ma non rilevato'; fi
+}
+selected() {
+    local mode=$1 category=$2
+    [[ $mode == all || ( $category == base && $mode != gnome ) || $mode == "$category" || ( $mode == desktop && $category == gnome-apps ) || ( $mode == gnome && $category == gnome-apps ) ]]
+}
+run_catalog() {
+    local mode=$1 row category last='' count=0 total=0
+    for row in "${CATALOG[@]}"; do selected "$mode" "${row%%|*}" && ((total+=1)); done
+    for row in "${CATALOG[@]}"; do
+        category=${row%%|*}; selected "$mode" "$category" || continue
+        if [[ $category != "$last" ]]; then section "${category^^}"; last=$category; fi
+        ((count+=1)); printf '%s[%02d/%02d]%s ' "$C_DIM" "$count" "$total" "$C_RESET"
+        process_row "$row"
+    done
+}
+verify_all() {
+    local row category name method target extra alt value
+    section 'INVENTARIO'
+    if (( ! FNM_READY )) && command -v fnm >/dev/null; then fnm_env || true; fi
+    for row in "${CATALOG[@]}"; do
+        parse_row "$row" || { record ERRORE Catalogo "Riga non valida"; continue; }
+        if [[ $method == manual ]]; then record SALTATO "$name" "$extra"
+        elif value=$(detect "$method" "$target" "$extra" "$alt"); then record PRESENTE "$name" "$value"
+        else record ASSENTE "$name" "$method: $target"; fi
+    done
+}
+update_system() {
+    section 'AGGIORNAMENTI'
+    root dnf upgrade --refresh -y && record OK 'DNF aggiornamento' || record ERRORE 'DNF aggiornamento'
+    if command -v flatpak >/dev/null; then
+        root flatpak update --system -y --noninteractive && record OK 'Flatpak sistema' || record ERRORE 'Flatpak sistema'
+        flatpak update --user -y --noninteractive && record OK 'Flatpak utente' || record ERRORE 'Flatpak utente'
+    fi
+    if command -v snap >/dev/null; then root snap refresh && record OK 'Snap aggiornamento' || record ERRORE 'Snap aggiornamento'; fi
+}
+check_updates() {
+    local rc scope file
+    section 'CONTROLLO AGGIORNAMENTI'
+    if sudo -v; then
+        USE_SUDO=1
+        root dnf check-upgrade --refresh > "$CACHE/dnf-updates.txt" 2>&1; rc=$?
+    else
+        rc=1; printf 'Autenticazione sudo non riuscita\n' > "$CACHE/dnf-updates.txt"
+    fi
+    case $rc in 0) record OK DNF 'Nessun aggiornamento disponibile';; 100) record ATTENZIONE DNF 'Aggiornamenti disponibili';; *) record ERRORE DNF "Controllo: codice $rc";; esac
+    cat "$CACHE/dnf-updates.txt"
+    if command -v flatpak >/dev/null; then
+        for scope in system user; do
+            file="$CACHE/flatpak-$scope-updates.txt"
+            if flatpak remote-ls --updates "--$scope" --columns=application > "$file" 2> "$file.err"; then
+                if grep -q '[^[:space:]]' "$file"; then record ATTENZIONE "Flatpak $scope" 'Aggiornamenti disponibili'; cat "$file"; else record OK "Flatpak $scope" 'Nessun aggiornamento'; fi
+            else record ERRORE "Flatpak $scope" 'Controllo non riuscito'; cat "$file.err"; fi
+        done
+    fi
+    if command -v snap >/dev/null; then
+        note 'Aggiornamenti Snap: snap refresh --list'; timeout 30 snap refresh --list || true
+    fi
+}
+report() {
+    local rowsfile="$CACHE/results-$RUN_ID.tsv" downloadsfile="$CACHE/downloads-$RUN_ID.txt"
+    printf '%s\n' "${ROWS[@]}" > "$rowsfile"; printf '%s\n' "${DOWNLOADS[@]}" > "$downloadsfile"
+    python3 - "$rowsfile" "$downloadsfile" "$REPORT" "$VERSION" "$LOG" <<'PY'
+import sys,html,collections,datetime
+from pathlib import Path
+r,d,p,v,l=sys.argv[1:]; esc=html.escape
+rows=[line.split('\t',2) for line in Path(r).read_text().splitlines() if line]; counts=collections.Counter(x[0] for x in rows)
+css='''*{box-sizing:border-box}body{margin:0;background:#101827;color:#e5edf8;font:15px system-ui}main{max-width:1100px;margin:auto;padding:32px}h1{color:#67e8f9;margin:0}h2{font-size:19px;color:#a5d9fa}small{color:#9baac0}.stats{display:flex;flex-wrap:wrap;gap:12px;margin:26px 0}.stat{background:#1b293d;padding:15px 20px;border-radius:12px}.num{font-size:27px;font-weight:700}table{border-collapse:collapse;width:100%;background:#172438}td,th{text-align:left;padding:12px;border-bottom:1px solid #30415b;overflow-wrap:anywhere}th{color:#9bc9e9}.PRESENTE,.INSTALLATO,.OK{color:#86efac}.ERRORE{color:#fca5a5}.SALTATO,.DA_ATTIVARE,.ATTENZIONE,.ASSENTE{color:#fcd34d}.PIANIFICATO{color:#93c5fd}li{overflow-wrap:anywhere}'''
+out=['<!doctype html><html lang="it"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Bob - Report</title><style>'+css+'</style><main><h1>BobHasAnewLinuxDistro</h1><p>Versione '+esc(v)+' | '+esc(datetime.datetime.now().astimezone().isoformat(timespec='seconds'))+'</p><div class="stats">']
+for state,n in sorted(counts.items()): out.append(f'<div class="stat"><div class="num {esc(state)}">{n}</div>{esc(state)}</div>')
+out.append('</div><h2>Risultati operazioni</h2><table><thead><tr><th>Stato</th><th>Voce</th><th>Dettagli</th></tr></thead><tbody>')
+for state,name,detail in rows: out.append(f'<tr><td class="{esc(state)}">{esc(state)}</td><td>{esc(name)}</td><td>{esc(detail)}</td></tr>')
+out.append('</tbody></table><h2>Download</h2><ul>')
+for line in Path(d).read_text().splitlines():
+    if line: out.append('<li>'+esc(line)+'</li>')
+out.append('</ul><h2>Log</h2><p>'+esc(l)+'</p></main></html>')
+Path(p).write_text(''.join(out),encoding='utf-8')
+PY
+    if [[ $? == 0 ]]; then note "Report HTML: $REPORT"; else record ERRORE Report 'Impossibile generare HTML'; fi
+    local row state n=0 errors=0
+    for row in "${ROWS[@]}"; do state=${row%%$'\t'*}; ((n+=1)); [[ $state == ERRORE ]] && ((errors+=1)); done
+    local -A counts=()
+    for row in "${ROWS[@]}"; do state=${row%%$'\t'*}; counts[$state]=$(( ${counts[$state]:-0} + 1 )); done
+    printf '\n%sRisultati: %d | Errori: %d%s\n' "$C_BOLD" "$n" "$errors" "$C_RESET"
+    printf '%sPresenti: %d | Installati: %d | OK: %d%s\n' "$C_GREEN" "${counts[PRESENTE]:-0}" "${counts[INSTALLATO]:-0}" "${counts[OK]:-0}" "$C_RESET"
+    printf '%sSaltati: %d | Da attivare: %d | Attenzione: %d%s\n' "$C_YELLOW" "${counts[SALTATO]:-0}" "${counts[DA_ATTIVARE]:-0}" "${counts[ATTENZIONE]:-0}" "$C_RESET"
+    printf '%sPianificati: %d | Assenti: %d%s\n' "$C_CYAN" "${counts[PIANIFICATO]:-0}" "${counts[ASSENTE]:-0}" "$C_RESET"
+    (( RESTART_NEEDED )) && note 'GNOME: logout/login per applicare le estensioni.'
+    (( errors == 0 ))
+}
+start_run() {
+    ROWS=(); DOWNLOADS=(); GNOME_BACKUP=''; RESTART_NEEDED=0; FLATPAK_READY=0; SNAP_READY=0; DOTNET_READY=0
+    RUN_ID="$(date +%Y%m%d-%H%M%S)-$$-$RANDOM"; REPORT="$REPORTS/report-$RUN_ID.html"
+}
+perform() {
+    local mode=$1; start_run
+    case $mode in
+        all|development|desktop|network|gnome)
+            run_catalog "$mode"
+            if [[ $mode == all ]] && (( ! DRY )); then check_updates; fi;;
+        verify) verify_all;; updates) check_updates;; update) update_system;; backup) backup_gnome;;
+        *) return 2;;
+    esac
+    report
+}
+menu() {
+    local choice mode
+    while true; do
+        printf '\n%s%s  MENU PRINCIPALE%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET"
+        printf '%s\n' '  1. Installazione completa' '  2. Sviluppo' '  3. Desktop' '  4. Rete / container' '  5. Aggiorna sistema' '  6. Controlla aggiornamenti' '  7. Inventario' '  8. Backup GNOME' '  9. Solo GNOME' ' 10. Dry-run' '  0. Esci'
+        read -rp '  Scelta > ' choice || return 0
+        DRY=0
+        case $choice in 1) mode=all;; 2) mode=development;; 3) mode=desktop;; 4) mode=network;; 5) mode=update;; 6) mode=updates;; 7) mode=verify;; 8) mode=backup;; 9) mode=gnome;; 10) mode=all; DRY=1;; 0) return 0;; *) note 'Scelta non valida'; continue;; esac
+        perform "$mode" || true
+    done
+}
+usage() { printf '%s\n' "Uso: $0 [--all|--development|--desktop|--network|--gnome|--verify|--updates|--update|--backup|--list] [--dry-run]"; }
+main() {
+    local mode=menu arg
+    for arg in "$@"; do
+        case $arg in --help|-h) usage; return 0;; --version) echo "$APP $VERSION"; return 0;; --list) mode=list;; --dry-run) DRY=1;; --all|--development|--desktop|--network|--gnome|--verify|--updates|--update|--backup) mode=${arg#--};; *) usage; return 2;; esac
+    done
+    load_catalog || return 1
+    if [[ $mode == list ]]; then printf '%s\n' "${CATALOG[@]}"; return 0; fi
+    if (( EUID == 0 )); then echo 'Non eseguire come root.' >&2; return 1; fi
+    if ! command -v rpm >/dev/null || [[ $(rpm -E %fedora) != 45 || $(uname -m) != x86_64 ]]; then echo 'Serve Fedora 45 x86_64 Workstation.' >&2; return 1; fi
+    if [[ -e /run/ostree-booted ]]; then echo 'Fedora Atomic non supportata.' >&2; return 1; fi
+    local cmd; for cmd in dnf sudo curl python3 flock tee timeout; do command -v "$cmd" >/dev/null || { echo "Comando mancante: $cmd" >&2; return 1; }; done
+    if (( DRY )) && [[ $mode == update || $mode == updates || $mode == backup ]]; then echo '--dry-run non supportato con --update/--updates/--backup.'; return 2; fi
+    if (( DRY )) && [[ $mode == menu ]]; then mode=all; fi
+    mkdir -p "$INSTALLERS" "$LOGS" "$REPORTS" "$CACHE" || return 1
+    exec 9> "$ROOT/.bob.lock" || return 1
+    flock -n 9 || { echo 'Bob e gia in esecuzione.'; return 1; }
+    LOG="$LOGS/bob-$(date +%Y%m%d-%H%M%S)-$$.log"
+    exec > >(tee -a "$LOG") 2>&1
+    trap 'printf "\nInterrotto. Log: %s\n" "$LOG"; exit 130' INT
+    header; note "Cartella: $ROOT"; note "Catalogo: $CATALOG_FILE"; note "Log: $LOG"
+    [[ $mode == menu ]] && { menu; return; }
+    perform "$mode"
+}
+
+[[ ${BASH_SOURCE[0]} != "$0" ]] || main "$@"
