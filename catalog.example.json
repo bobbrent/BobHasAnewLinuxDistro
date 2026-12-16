@@ -1,5 +1,5 @@
 {
-  "version": "2.2.2",
+  "version": "2.3.0",
   "items": [
     {
       "category": "base",
@@ -17,6 +17,26 @@
       "name": "Example Flatpak",
       "method": "flatpak",
       "target": "org.gnome.Calculator"
+    },
+    {
+      "category": "network",
+      "name": "Example Tor",
+      "method": "pkg",
+      "target": "tor",
+      "post": {
+        "files": [
+          {
+            "path": "/etc/tor/torrc",
+            "mode": "0644",
+            "content": "SocksPort 9050\nRunAsDaemon 1\nLog notice stdout\n"
+          }
+        ],
+        "service": {
+          "unit": "tor.service",
+          "scope": "system",
+          "action": "enable-restart"
+        }
+      }
     }
   ]
 }

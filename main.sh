@@ -10,7 +10,7 @@
 set -uo pipefail
 umask 077
 APP=BobHasAnewLinuxDistro
-VERSION=2.2.2
+VERSION=2.3.0
 ROOT="${BOB_ROOT:-$HOME/Downloads/Installers/$APP}"
 INSTALLERS="$ROOT/installers"; LOGS="$ROOT/logs"; REPORTS="$ROOT/reports"; CACHE="$ROOT/cache"
 export PATH="$HOME/.local/bin:$PATH"
@@ -105,7 +105,7 @@ load_catalog() {
     [[ -f $file ]] || { echo "Missing catalog: $file" >&2; return 1; }
     [[ -n $DISTRO_FAMILY ]] || { echo 'Distro not detected.' >&2; return 1; }
     mapfile -t CATALOG < <(DISTRO_FAMILY="$DISTRO_FAMILY" python3 - "$file" <<'PY'
-import json, os, sys
+import json, os, re, sys
 path = sys.argv[1]
 family = os.environ["DISTRO_FAMILY"]
 try:
@@ -171,13 +171,64 @@ for i, it in enumerate(items, 1):
         if "|" in extra:
             print(f"Item {i}: archive must not contain |", file=sys.stderr)
             sys.exit(1)
+    post = it.get("post")
+    post_json = ""
+    if post is not None:
+        if not isinstance(post, dict):
+            print(f"Item {i}: invalid post", file=sys.stderr)
+            sys.exit(1)
+        files = post.get("files")
+        service = post.get("service")
+        if files is None and service is None:
+            print(f"Item {i}: post requires files and/or service", file=sys.stderr)
+            sys.exit(1)
+        if files is not None:
+            if not isinstance(files, list) or not files:
+                print(f"Item {i}: invalid post.files", file=sys.stderr)
+                sys.exit(1)
+            for j, f in enumerate(files, 1):
+                if not isinstance(f, dict):
+                    print(f"Item {i}: post.files[{j}] invalid", file=sys.stderr)
+                    sys.exit(1)
+                path = f.get("path")
+                content = f.get("content")
+                mode = f.get("mode", "0644")
+                if not isinstance(path, str) or not path.startswith("/") or "|" in path:
+                    print(f"Item {i}: post.files[{j}].path invalid", file=sys.stderr)
+                    sys.exit(1)
+                if not isinstance(content, str) or not content:
+                    print(f"Item {i}: post.files[{j}].content required", file=sys.stderr)
+                    sys.exit(1)
+                if not isinstance(mode, str) or not re.fullmatch(r"0?[0-7]{3}", mode):
+                    print(f"Item {i}: post.files[{j}].mode invalid", file=sys.stderr)
+                    sys.exit(1)
+        if service is not None:
+            if not isinstance(service, dict):
+                print(f"Item {i}: invalid post.service", file=sys.stderr)
+                sys.exit(1)
+            unit = service.get("unit")
+            scope = service.get("scope", "system")
+            action = service.get("action", "enable-restart")
+            if not isinstance(unit, str) or not unit or "|" in unit:
+                print(f"Item {i}: post.service.unit invalid", file=sys.stderr)
+                sys.exit(1)
+            if scope not in ("system", "user"):
+                print(f"Item {i}: post.service.scope invalid", file=sys.stderr)
+                sys.exit(1)
+            if action not in ("enable-restart", "enable-now"):
+                print(f"Item {i}: post.service.action invalid", file=sys.stderr)
+                sys.exit(1)
+        post_json = json.dumps(post, ensure_ascii=False, separators=(",", ":"))
+        if "|" in post_json:
+            print(f"Item {i}: post must not contain |", file=sys.stderr)
+            sys.exit(1)
     if not isinstance(target, str) or not isinstance(extra, str) or not isinstance(alt, str):
         print(f"Item {i}: invalid string fields", file=sys.stderr)
         sys.exit(1)
     if method != "manual" and not target:
         print(f"Item {i}: target required", file=sys.stderr)
         sys.exit(1)
-    print("|".join([it["category"], it["name"], method, target, extra, alt]))
+    print("|".join([it["category"], it["name"], method, target, extra, alt, post_json]))
     out_count += 1
 if out_count == 0:
     print("No items for this distro", file=sys.stderr)
@@ -729,6 +780,137 @@ process_extension() {
 }
 
 #
+# Post-install: idempotent managed files + optional service enable/restart.
+# Returns 0 unchanged, 1 changed, 20 would-change (check-only), other = error.
+#
+post_prepare_stage() {
+    local post_json=$1 stage=$2
+    python3 - "$post_json" "$stage" <<'PY'
+import json, pathlib, sys
+post = json.loads(sys.argv[1])
+stage = pathlib.Path(sys.argv[2])
+files = post.get("files") or []
+for i, f in enumerate(files):
+    content = f["content"]
+    if not content.endswith("\n"):
+        content += "\n"
+    (stage / f"{i}.body").write_text(content, encoding="utf-8")
+    mode = f.get("mode", "0644")
+    (stage / f"{i}.meta").write_text(f"{mode}\n{f['path']}\n", encoding="utf-8")
+(stage / "count").write_text(str(len(files)), encoding="utf-8")
+svc = post.get("service")
+if isinstance(svc, dict) and svc:
+    (stage / "service.json").write_text(json.dumps(svc, separators=(",", ":")), encoding="utf-8")
+PY
+}
+# Check-only: no sudo. Unreadable/missing counts as drift.
+post_files_drift() {
+    local stage=$1 i n path body
+    n=$(<"$stage/count")
+    [[ $n =~ ^[0-9]+$ ]] || return 1
+    for ((i=0; i<n; i++)); do
+        path=$(sed -n '2p' "$stage/$i.meta")
+        body="$stage/$i.body"
+        if [[ -r $path ]] && cmp -s "$body" "$path"; then
+            continue
+        fi
+        return 0
+    done
+    return 1
+}
+post_apply_files() {
+    local stage=$1 i n path mode body changed=0
+    n=$(<"$stage/count")
+    [[ $n =~ ^[0-9]+$ ]] || return 2
+    for ((i=0; i<n; i++)); do
+        mode=$(sed -n '1p' "$stage/$i.meta")
+        path=$(sed -n '2p' "$stage/$i.meta")
+        body="$stage/$i.body"
+        if root cmp -s "$body" "$path" 2>/dev/null; then
+            continue
+        fi
+        root install -m "$mode" "$body" "$path" || return 2
+        changed=1
+    done
+    return "$changed"
+}
+post_apply_service() {
+    local stage=$1 force_restart=$2
+    local unit scope action
+    [[ -f $stage/service.json ]] || return 0
+    eval "$(python3 - "$stage/service.json" <<'PY'
+import json, shlex, sys
+s = json.load(open(sys.argv[1], encoding="utf-8"))
+print(f"unit={shlex.quote(s['unit'])}")
+print(f"scope={shlex.quote(s.get('scope', 'system'))}")
+print(f"action={shlex.quote(s.get('action', 'enable-restart'))}")
+PY
+)" || return 1
+    case $scope in
+        user)
+            systemctl --user enable "$unit" || return 1
+            if [[ $action == enable-now ]]; then
+                systemctl --user enable --now "$unit" || return 1
+            elif (( force_restart )) || ! systemctl --user is-active --quiet "$unit" 2>/dev/null; then
+                systemctl --user restart "$unit" || return 1
+            fi
+            ;;
+        system)
+            root systemctl enable "$unit" || return 1
+            if [[ $action == enable-now ]]; then
+                root systemctl enable --now "$unit" || return 1
+            elif (( force_restart )) || ! systemctl is-active --quiet "$unit" 2>/dev/null; then
+                root systemctl restart "$unit" || return 1
+            fi
+            ;;
+        *) return 1;;
+    esac
+}
+#
+# Apply or check post. Sets DETAIL. rc: 0 ok/unchanged, 1 applied changes, 20 drift (check).
+#
+apply_post() {
+    local post_json=$1 mode=${2:-apply} stage rc=0 files_changed=0
+    DETAIL=''
+    [[ -n $post_json ]] || return 0
+    stage=$(mktemp -d "$CACHE/post.XXXXXX") || return 1
+    if ! post_prepare_stage "$post_json" "$stage"; then
+        rm -rf -- "$stage"
+        DETAIL='post prepare failed'
+        return 1
+    fi
+    if [[ $mode == check ]]; then
+        if post_files_drift "$stage"; then
+            DETAIL='config drift'
+            rm -rf -- "$stage"
+            return 20
+        fi
+        DETAIL='config ok'
+        rm -rf -- "$stage"
+        return 0
+    fi
+    post_apply_files "$stage"; rc=$?
+    case $rc in
+        0) ;;
+        1) files_changed=1;;
+        *) DETAIL='post file write failed'; rm -rf -- "$stage"; return 1;;
+    esac
+    if ! post_apply_service "$stage" "$files_changed"; then
+        DETAIL='post service failed'
+        rm -rf -- "$stage"
+        return 1
+    fi
+    if (( files_changed )); then
+        DETAIL='config updated'
+        rm -rf -- "$stage"
+        return 1
+    fi
+    DETAIL='config ok'
+    rm -rf -- "$stage"
+    return 0
+}
+
+#
 # Catalog row processing and run modes.
 #
 parse_row() {
@@ -739,19 +921,45 @@ parse_row() {
         rest=${rest#*|}
     done
     [[ $rest == *'|'* ]] || return 1
-    extra=${rest%|*}; alt=${rest##*|}
+    extra=${rest%%|*}
+    rest=${rest#*|}
+    [[ $rest == *'|'* ]] || return 1
+    alt=${rest%%|*}
+    post=${rest#*|}
 }
 process_row() {
-    local row=$1 category name method target extra alt installed rc=0
+    local row=$1 category name method target extra alt post installed rc=0 post_rc=0 post_detail=''
     parse_row "$row" || { record ERROR Catalog "Invalid row"; return; }
     [[ $method != manual ]] || { record SKIPPED "$name" "$extra"; return; }
     if (( DRY )); then
-        if installed=$(detect "$method" "$target" "$extra" "$alt"); then record PRESENT "$name" "$installed"; else record PLANNED "$name" "$method: $target"; fi
+        if installed=$(detect "$method" "$target" "$extra" "$alt"); then
+            if [[ -n $post ]]; then
+                apply_post "$post" check; post_rc=$?; post_detail=$DETAIL
+                if (( post_rc == 20 )); then record PLANNED "$name" "$installed; would configure"
+                elif (( post_rc == 0 )); then record PRESENT "$name" "$installed; $post_detail"
+                else record ERROR "$name" "${post_detail:-post check failed}"; fi
+            else
+                record PRESENT "$name" "$installed"
+            fi
+        else
+            record PLANNED "$name" "$method: $target${post:+; +post}"
+        fi
         return
     fi
     if [[ $method == gnome ]]; then process_extension "$name" "$target" "$extra"; return; fi
     if [[ $method == node ]] && (( ! FNM_READY )) && command -v fnm >/dev/null; then fnm_env || true; fi
-    if installed=$(detect "$method" "$target" "$extra" "$alt"); then record PRESENT "$name" "$installed"; return; fi
+    if installed=$(detect "$method" "$target" "$extra" "$alt"); then
+        if [[ -n $post ]]; then
+            note "Configuring: $name (post)"
+            apply_post "$post" apply; post_rc=$?; post_detail=$DETAIL
+            if (( post_rc == 0 )); then record PRESENT "$name" "$installed; $post_detail"
+            elif (( post_rc == 1 )); then record INSTALLED "$name" "$installed; $post_detail"
+            else record ERROR "$name" "${post_detail:-post failed}"; fi
+        else
+            record PRESENT "$name" "$installed"
+        fi
+        return
+    fi
     DETAIL=''
     note "Installing: $name ($method)"
     case $method in
@@ -766,7 +974,18 @@ process_row() {
     rc=$?
     if (( rc == 20 )); then record SKIPPED "$name" "${DETAIL:-Unavailable}"; return; fi
     if (( rc != 0 )); then record ERROR "$name" "${DETAIL:-exit $rc}"; return; fi
-    if installed=$(detect "$method" "$target" "$extra" "$alt"); then record INSTALLED "$name" "$installed"; else record ERROR "$name" 'installed but not detected'; fi
+    if ! installed=$(detect "$method" "$target" "$extra" "$alt"); then
+        record ERROR "$name" 'installed but not detected'
+        return
+    fi
+    if [[ -n $post ]]; then
+        note "Configuring: $name (post)"
+        apply_post "$post" apply; post_rc=$?; post_detail=$DETAIL
+        if (( post_rc == 0 || post_rc == 1 )); then record INSTALLED "$name" "$installed; $post_detail"
+        else record ERROR "$name" "$installed; ${post_detail:-post failed}"; fi
+    else
+        record INSTALLED "$name" "$installed"
+    fi
 }
 selected() {
     local mode=$1 category=$2
@@ -785,14 +1004,22 @@ run_catalog() {
     done
 }
 verify_all() {
-    local row category name method target extra alt value
+    local row category name method target extra alt post value post_rc=0 post_detail=''
     section 'INVENTORY'
     if (( ! FNM_READY )) && command -v fnm >/dev/null; then fnm_env || true; fi
     for row in "${CATALOG[@]}"; do
         parse_row "$row" || { record ERROR Catalog "Invalid row"; continue; }
         if [[ $method == manual ]]; then record SKIPPED "$name" "$extra"
-        elif value=$(detect "$method" "$target" "$extra" "$alt"); then record PRESENT "$name" "$value"
-        else record MISSING "$name" "$method: $target"; fi
+        elif value=$(detect "$method" "$target" "$extra" "$alt"); then
+            if [[ -n $post ]]; then
+                apply_post "$post" check; post_rc=$?; post_detail=$DETAIL
+                if (( post_rc == 0 )); then record PRESENT "$name" "$value; $post_detail"
+                elif (( post_rc == 20 )); then record WARN "$name" "$value; $post_detail"
+                else record ERROR "$name" "$value; ${post_detail:-post check failed}"; fi
+            else
+                record PRESENT "$name" "$value"
+            fi
+        else record MISSING "$name" "$method: $target${post:+; +post}"; fi
     done
 }
 update_system() {
@@ -1027,8 +1254,9 @@ menu() {
 # Smoke checks: catalog parse, menu shape, detect idempotence, dry-run.
 #
 self_test() {
-    local fail=0 row category name method target extra alt mode
+    local fail=0 row category name method target extra alt post mode
     local tmp root_save catalog_save installers_save logs_save reports_save cache_save
+    local post_items=0
     pass() { printf '%s[OK]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
     fail_msg() { printf '%s[FAIL]%s %s\n' "$C_RED" "$C_RESET" "$*"; fail=1; }
     skip() { printf '%s[SKIP]%s %s\n' "$C_YELLOW" "$C_RESET" "$*"; }
@@ -1048,7 +1276,12 @@ self_test() {
             pkg|flatpak|snap|repo|repo_file|rpm_url|script|node|dotnet|git|composer|archive|appimage|service|gnome|manual) ;;
             *) fail_msg "unhandled method: $method ($name)";;
         esac
+        [[ -n $post ]] && ((post_items+=1))
+        if [[ -n $post ]]; then
+            python3 -c 'import json,sys; json.loads(sys.argv[1])' "$post" || fail_msg "post JSON: $name"
+        fi
     done
+    (( post_items > 0 )) && pass "example post items=$post_items" || fail_msg 'example missing post item'
 
     if [[ -f $SCRIPT_DIR/catalog.json ]]; then
         load_catalog "$SCRIPT_DIR/catalog.json" || fail_msg 'load catalog.json'

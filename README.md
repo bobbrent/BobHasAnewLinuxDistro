@@ -62,12 +62,12 @@ Catalog
 -------
 
 Required fields: ``category``, ``name``, ``method``, ``target``.  
-Optional: ``extra``, ``alt``, ``distros``, ``targets``, ``archive``.
+Optional: ``extra``, ``alt``, ``distros``, ``targets``, ``archive``, ``post``.
 
 * Example::
 
       {
-        "version": "2.2.2",
+        "version": "2.3.0",
         "items": [
           {
             "category": "base",
@@ -99,6 +99,8 @@ Methods
 
 * ``distros`` — family filter
 * ``targets`` — per-distro package names
+* ``post`` — idempotent managed files and/or service after install
+  (full-file replace; re-runs safely when already ``PRESENT``)
 
 Examples
 --------
@@ -132,4 +134,27 @@ Examples
         "method": "gnome",
         "target": "dash-to-dock@micxgx.gmail.com",
         "extra": "on"
+      }
+
+* Post-install config (idempotent file + service)::
+
+      {
+        "category": "network",
+        "name": "Tor",
+        "method": "pkg",
+        "target": "tor",
+        "post": {
+          "files": [
+            {
+              "path": "/etc/tor/torrc",
+              "mode": "0644",
+              "content": "SocksPort 9050\\nRunAsDaemon 1\\n"
+            }
+          ],
+          "service": {
+            "unit": "tor.service",
+            "scope": "system",
+            "action": "enable-restart"
+          }
+        }
       }
