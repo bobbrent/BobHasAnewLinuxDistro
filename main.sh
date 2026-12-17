@@ -519,7 +519,10 @@ install_script() {
 }
 install_rpm_url() {
     [[ $DISTRO_FAMILY == fedora ]] || { DETAIL='rpm_url method is RPM-only'; return 20; }
-    local url file key actual; IFS=';' read -r url file key <<< "$2"
+    local url file key gpgcheck actual
+    IFS=';' read -r url file key gpgcheck <<< "$2"
+    [[ -n $gpgcheck ]] || gpgcheck=1
+    [[ $gpgcheck == 0 || $gpgcheck == 1 ]] || return 1
     fetch "$url" "$file" || return 1
     actual=$(rpm -qp --qf '%{NAME}' "$INSTALLERS/$file" 2>/dev/null) || return 1
     [[ $actual == "$1" ]] || return 1
@@ -527,7 +530,7 @@ install_rpm_url() {
         fetch "$key" "$1-signing-key.asc" || return 1
         root rpm --import "$INSTALLERS/$1-signing-key.asc" || return 1
     fi
-        root dnf install -y --setopt=localpkg_gpgcheck=1 "$INSTALLERS/$file"
+    root dnf install -y --setopt="localpkg_gpgcheck=$gpgcheck" "$INSTALLERS/$file"
 }
 install_node() {
     if ! command -v fnm >/dev/null; then
