@@ -10,7 +10,7 @@
 set -uo pipefail
 umask 077
 APP=BobHasAnewLinuxDistro
-VERSION=2.3.0
+VERSION=2.3.2
 ROOT="${BOB_ROOT:-$HOME/Downloads/Installers/$APP}"
 INSTALLERS="$ROOT/installers"; LOGS="$ROOT/logs"; REPORTS="$ROOT/reports"; CACHE="$ROOT/cache"
 export PATH="$HOME/.local/bin:$PATH"
@@ -179,9 +179,29 @@ for i, it in enumerate(items, 1):
             sys.exit(1)
         files = post.get("files")
         service = post.get("service")
-        if files is None and service is None:
-            print(f"Item {i}: post requires files and/or service", file=sys.stderr)
+        script_file = post.get("script_file")
+        check = post.get("check")
+        if files is None and service is None and script_file is None:
+            print(f"Item {i}: post requires files, service, and/or script_file", file=sys.stderr)
             sys.exit(1)
+        if script_file is not None:
+            if not isinstance(script_file, str) or not script_file or "|" in script_file:
+                print(f"Item {i}: invalid post.script_file", file=sys.stderr)
+                sys.exit(1)
+            if script_file.startswith("/") or ".." in script_file.split("/"):
+                print(f"Item {i}: post.script_file must be relative", file=sys.stderr)
+                sys.exit(1)
+            if not re.fullmatch(r"[A-Za-z0-9._/-]+", script_file):
+                print(f"Item {i}: post.script_file invalid chars", file=sys.stderr)
+                sys.exit(1)
+            script_path = os.path.join(os.path.dirname(path), script_file)
+            if not os.path.isfile(script_path):
+                print(f"Item {i}: post.script_file missing: {script_file}", file=sys.stderr)
+                sys.exit(1)
+        if check is not None:
+            if not isinstance(check, str) or not check or "|" in check:
+                print(f"Item {i}: invalid post.check", file=sys.stderr)
+                sys.exit(1)
         if files is not None:
             if not isinstance(files, list) or not files:
                 print(f"Item {i}: invalid post.files", file=sys.stderr)
@@ -284,10 +304,23 @@ root() {
         ( umask 022; sudo "$@" )
 }
 fetch() {
-    local url=$1 file=$2 tmp
+    local url=$1 file=$2 tmp rc=1
     [[ $url == https://* ]] || return 1
     tmp=$(mktemp "$INSTALLERS/.download.XXXXXX") || return 1
-    if curl --proto '=https' --proto-redir '=https' -fLsS --retry 3 --connect-timeout 15 --max-time 900 "$url" -o "$tmp" && [[ -s $tmp ]] && mv -f -- "$tmp" "$INSTALLERS/$file"; then
+    note "Downloading: $file"
+    if (( LIVE )) && [[ -w $TTY ]]; then
+        # Progress meter on the live TTY — silent curl looks hung on multi‑GB archives.
+        if curl --proto '=https' --proto-redir '=https' -fL --retry 3 --connect-timeout 15 --max-time 900 \
+            --progress-meter "$url" -o "$tmp" 2>"$TTY" && [[ -s $tmp ]] && mv -f -- "$tmp" "$INSTALLERS/$file"; then
+            rc=0
+        fi
+    else
+        if curl --proto '=https' --proto-redir '=https' -fLsS --retry 3 --connect-timeout 15 --max-time 900 \
+            "$url" -o "$tmp" && [[ -s $tmp ]] && mv -f -- "$tmp" "$INSTALLERS/$file"; then
+            rc=0
+        fi
+    fi
+    if (( rc == 0 )); then
         DOWNLOADS+=("$file <- $url"); note "Downloaded: $file"; return 0
     fi
     rm -f -- "$tmp"; return 1
@@ -609,10 +642,34 @@ PY
     file=$(printf '%s' "$page_html" | python3 -c 'import re,sys; p=re.compile(sys.argv[1]); m=p.search(sys.stdin.read());
 print(m.group(0) if m else ""); sys.exit(0 if m else 1)' "$file_regex") || return 1
     [[ -n $file ]] || return 1
-    sha=$(python3 -c 'import re,sys; s=sys.stdin.read(); p=re.search(r"sha256sum\s+"+re.escape(sys.argv[1])+r"\s*<[^>]*>\s*([0-9a-f]{64})",s,re.I) or re.search(re.escape(sys.argv[1])+r"[^0-9a-fA-F]{1,200}([0-9a-f]{64})",s); print(p.group(1) if p else "")' "$file" <<< "$page_html")
-    if [[ ! $sha =~ ^[a-fA-F0-9]{64}$ ]]; then
-        sha=$(python3 -c 'import re,sys,html; s=html.unescape(re.sub(r"<[^>]+>"," ",sys.stdin.read())); m=re.search(r"sha256sum\s+"+re.escape(sys.argv[1])+r"\s+([a-fA-F0-9]{64})",s); print(m.group(1) if m else "")' "$file" <<< "$page_html")
-    fi
+    sha=$(python3 - "$file" <<'SHA_PY' 3<<< "$page_html"
+import html, os, re, sys
+file = sys.argv[1]
+with os.fdopen(3) as f:
+    s = f.read()
+patterns = (
+    re.compile(r"sha256sum\s+" + re.escape(file) + r"\s*<[^>]*>\s*([0-9a-f]{64})", re.I),
+    re.compile(re.escape(file) + r"[^0-9a-fA-F]{1,200}([0-9a-f]{64})", re.I),
+)
+for p in patterns:
+    m = p.search(s)
+    if m:
+        print(m.group(1))
+        raise SystemExit(0)
+plain = html.unescape(re.sub(r"<[^>]+>", " ", s))
+plain = re.sub(r"\s+", " ", plain)
+for p in (
+    re.compile(r"sha256sum\s+" + re.escape(file) + r"\s+([a-fA-F0-9]{64})", re.I),
+    # Table rows: filename, size (e.g. 1.6 GB), then sha — size digits break [^0-9a-f].
+    re.compile(re.escape(file) + r".{0,80}?([a-fA-F0-9]{64})"),
+):
+    m = p.search(plain)
+    if m:
+        print(m.group(1))
+        raise SystemExit(0)
+print("")
+SHA_PY
+)
     [[ $sha =~ ^[a-fA-F0-9]{64}$ ]] || { note 'SHA256 not found'; return 1; }
     version=$(python3 -c 'import re,sys; m=re.search(r"(\d+(?:[._]\d+)*)", sys.argv[1]); print(m.group(1).replace(".","") if m else "")' "$file")
     [[ -n $version ]] || version=unknown
@@ -784,15 +841,17 @@ process_extension() {
 }
 
 #
-# Post-install: idempotent managed files + optional service enable/restart.
+# Post-install: idempotent files, optional service, optional script_file.
 # Returns 0 unchanged, 1 changed, 20 would-change (check-only), other = error.
 #
 post_prepare_stage() {
-    local post_json=$1 stage=$2
-    python3 - "$post_json" "$stage" <<'PY'
-import json, pathlib, sys
+    local post_json=$1 stage=$2 catalog_dir
+    catalog_dir=$(cd -- "$(dirname -- "$CATALOG_FILE")" && pwd) || return 1
+    python3 - "$post_json" "$stage" "$catalog_dir" <<'PY'
+import json, pathlib, shutil, sys
 post = json.loads(sys.argv[1])
 stage = pathlib.Path(sys.argv[2])
+script_dir = pathlib.Path(sys.argv[3])
 files = post.get("files") or []
 for i, f in enumerate(files):
     content = f["content"]
@@ -805,6 +864,13 @@ for i, f in enumerate(files):
 svc = post.get("service")
 if isinstance(svc, dict) and svc:
     (stage / "service.json").write_text(json.dumps(svc, separators=(",", ":")), encoding="utf-8")
+check = post.get("check")
+if isinstance(check, str) and check:
+    (stage / "check.sh").write_text(check + ("\n" if not check.endswith("\n") else ""), encoding="utf-8")
+script_file = post.get("script_file")
+if isinstance(script_file, str) and script_file:
+    src = script_dir / script_file
+    shutil.copy2(src, stage / "script.sh")
 PY
 }
 # Check-only: no sudo. Unreadable/missing counts as drift.
@@ -870,11 +936,28 @@ PY
         *) return 1;;
     esac
 }
+post_run_check() {
+    local stage=$1 rc=0
+    if [[ -f $stage/check.sh ]]; then
+        bash "$stage/check.sh"; rc=$?
+        return "$rc"
+    fi
+    if [[ -f $stage/script.sh ]]; then
+        BOB_POST_CHECK=1 bash "$stage/script.sh"; rc=$?
+        return "$rc"
+    fi
+    return 0
+}
+post_run_script() {
+    local stage=$1
+    [[ -f $stage/script.sh ]] || return 0
+    bash "$stage/script.sh"
+}
 #
 # Apply or check post. Sets DETAIL. rc: 0 ok/unchanged, 1 applied changes, 20 drift (check).
 #
 apply_post() {
-    local post_json=$1 mode=${2:-apply} stage rc=0 files_changed=0
+    local post_json=$1 mode=${2:-apply} stage rc=0 files_changed=0 script_changed=0
     DETAIL=''
     [[ -n $post_json ]] || return 0
     stage=$(mktemp -d "$CACHE/post.XXXXXX") || return 1
@@ -889,9 +972,15 @@ apply_post() {
             rm -rf -- "$stage"
             return 20
         fi
-        DETAIL='config ok'
+        post_run_check "$stage"; rc=$?
+        if (( rc == 0 )); then
+            DETAIL='config ok'
+            rm -rf -- "$stage"
+            return 0
+        fi
+        DETAIL='config drift'
         rm -rf -- "$stage"
-        return 0
+        return 20
     fi
     post_apply_files "$stage"; rc=$?
     case $rc in
@@ -904,7 +993,15 @@ apply_post() {
         rm -rf -- "$stage"
         return 1
     fi
-    if (( files_changed )); then
+    if [[ -f $stage/script.sh ]]; then
+        post_run_script "$stage"; rc=$?
+        case $rc in
+            0) ;;
+            1) script_changed=1;;
+            *) DETAIL='post script failed'; rm -rf -- "$stage"; return 1;;
+        esac
+    fi
+    if (( files_changed || script_changed )); then
         DETAIL='config updated'
         rm -rf -- "$stage"
         return 1

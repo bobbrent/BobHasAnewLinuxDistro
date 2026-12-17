@@ -99,8 +99,10 @@ Methods
 
 * ``distros`` — family filter
 * ``targets`` — per-distro package names
-* ``post`` — idempotent managed files and/or service after install
-  (full-file replace; re-runs safely when already ``PRESENT``)
+* ``post`` — after install (also when already ``PRESENT``):
+  managed ``files``, optional ``service``, optional ``script_file``
+  (+ ``check`` for inventory/dry-run). Scripts live next to the catalog
+  (no ``|`` in inline script bodies — use ``script_file``).
 
 Examples
 --------
