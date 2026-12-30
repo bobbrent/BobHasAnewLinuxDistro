@@ -10,7 +10,7 @@
 set -uo pipefail
 umask 077
 APP=BobHasAnewLinuxDistro
-VERSION=2.3.2
+VERSION=2.3.3
 ROOT="${BOB_ROOT:-$HOME/Downloads/Installers/$APP}"
 INSTALLERS="$ROOT/installers"; LOGS="$ROOT/logs"; REPORTS="$ROOT/reports"; CACHE="$ROOT/cache"
 export PATH="$HOME/.local/bin:$PATH"
@@ -501,7 +501,7 @@ ensure_repo() {
     fi
     [[ $id =~ ^[A-Za-z0-9._-]+$ && $base == https://* && $key == https://* ]] || return 1
     tmp=$(mktemp "$CACHE/repo.XXXXXX") || return 1
-    printf '[%s]\nname=%s\nbaseurl=%s\nenabled=1\ngpgcheck=1\ngpgkey=%s\n' "$id" "$id" "$base" "$key" > "$tmp"
+    printf '[%s]\nname=%s\nbaseurl=%s\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey=%s\n' "$id" "$id" "$base" "$key" > "$tmp"
     root install -m 0644 "$tmp" "/etc/yum.repos.d/bob-$id.repo"; local rc=$?
     rm -f -- "$tmp"; return "$rc"
 }
@@ -674,9 +674,21 @@ SHA_PY
     version=$(python3 -c 'import re,sys; m=re.search(r"(\d+(?:[._]\d+)*)", sys.argv[1]); print(m.group(1).replace(".","") if m else "")' "$file")
     [[ -n $version ]] || version=unknown
     major=${version:0:1}
-    url=${url_template//\{file\}/$file}
-    url=${url//\{version\}/$version}
-    url=${url//\{major\}/$major}
+    url=$(python3 - "$file" <<'URL_PY' 3<<< "$page_html"
+import html, os, re, sys
+file = sys.argv[1]
+with os.fdopen(3) as f:
+    s = f.read()
+m = re.search(r"https://[^\s\"'<>]+" + re.escape(file), s)
+print(html.unescape(m.group(0)) if m else "")
+URL_PY
+)
+    if [[ -z $url ]]; then
+        url=${url_template//\{file\}/$file}
+        url=${url//\{version\}/$version}
+        url=${url//\{major\}/$major}
+    fi
+    [[ $url == https://* ]] || { note 'Archive URL not found'; return 1; }
     fetch "$url" "$file" || return 1
     printf '%s  %s\n' "$sha" "$INSTALLERS/$file" | sha256sum -c - || return 1
     stage=$(mktemp -d "$CACHE/archive.XXXXXX") || return 1
