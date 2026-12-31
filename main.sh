@@ -4,8 +4,7 @@
 #
 # Copyright (C) 2026 Bob
 #
-# Catalog-driven package installer. main.sh is the engine;
-# catalog.json (local) lists what to install. See catalog.example.json.
+# Catalog-driven package installer.
 #
 set -uo pipefail
 umask 077
